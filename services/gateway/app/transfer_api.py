@@ -24,6 +24,8 @@ from faultweave_common.schemas import (
 from faultweave_common.security import authenticated_identity, authenticated_subject
 from faultweave_common.transfer_http import call_service
 
+from .demo_api import get_demo_store, is_sealed_payment, require_not_unfinished_demo
+from .demo_orchestration import DemoSessionStore, is_health_check_key, neutral_text
 from .incident_assistant import GroundedIncidentAssistant, get_incident_assistant
 from .intelligence_artifacts import get_frozen_artifacts
 from .intelligence_live import get_live_telemetry_buffer
@@ -51,6 +53,21 @@ async def _proxy(target, path, request, payload=None, method="POST"):
         ) from exc
 
 
+def _key(case: dict) -> str | None:
+    return (case.get("transfer") or {}).get("idempotency_key")
+
+
+def _protect(case: dict, store: DemoSessionStore) -> dict:
+    """Hide injection wording while a mystery payment is still sealed."""
+    return neutral_text(case) if is_sealed_payment(_key(case), store) else case
+
+
+def _without_health_checks(page: dict) -> dict:
+    """Health check payments are internal. Page totals still count them."""
+    items = [item for item in page["items"] if not is_health_check_key(item["idempotency_key"])]
+    return {**page, "items": items}
+
+
 @router.post("/auth/login", response_model=LoginResponse)
 async def login(payload: LoginRequest, request: Request):
     return await _proxy("authentication", "/internal/v1/auth/login", request, payload.model_dump())
@@ -74,16 +91,26 @@ async def create_account(
 
 @router.post("/transfers")
 async def transfer(
-    payload: TransferCreate, request: Request, _: str = Depends(authenticated_subject)
+    payload: TransferCreate,
+    request: Request,
+    _: str = Depends(authenticated_subject),
+    store: DemoSessionStore = Depends(get_demo_store),
 ):
-    return await _proxy("transaction", "/internal/v1/transfers", request, payload.model_dump())
+    case = await _proxy("transaction", "/internal/v1/transfers", request, payload.model_dump())
+    return _protect(case, store)
 
 
 @router.get("/transfers/by-key/{key}")
-async def transfer_by_key(key: str, request: Request, _: str = Depends(authenticated_subject)):
-    return await _proxy(
+async def transfer_by_key(
+    key: str,
+    request: Request,
+    _: str = Depends(authenticated_subject),
+    store: DemoSessionStore = Depends(get_demo_store),
+):
+    case = await _proxy(
         "transaction", f"/internal/v1/transfers/by-key/{key}", request, method="GET"
     )
+    return _protect(case, store)
 
 
 @router.get("/transfers", response_model=TransferCollection)
@@ -101,7 +128,9 @@ async def transfer_history(
             if value is not None
         }
     )
-    return await _proxy("transaction", f"/internal/v1/transfers?{query}", request, method="GET")
+    return _without_health_checks(
+        await _proxy("transaction", f"/internal/v1/transfers?{query}", request, method="GET")
+    )
 
 
 @router.get("/transfers/search", response_model=TransferSearchResponse)
@@ -125,8 +154,10 @@ async def transfer_review_queue(
     offset: int = Query(default=0, ge=0),
 ):
     query = urlencode({"limit": limit, "offset": offset})
-    return await _proxy(
-        "transaction", f"/internal/v1/transfers/review-queue?{query}", request, method="GET"
+    return _without_health_checks(
+        await _proxy(
+            "transaction", f"/internal/v1/transfers/review-queue?{query}", request, method="GET"
+        )
     )
 
 
@@ -173,10 +204,16 @@ async def transfer_contract(
 
 
 @router.get("/transfers/{transfer_id}")
-async def evidence(transfer_id: str, request: Request, _: str = Depends(authenticated_subject)):
-    return await _proxy(
+async def evidence(
+    transfer_id: str,
+    request: Request,
+    _: str = Depends(authenticated_subject),
+    store: DemoSessionStore = Depends(get_demo_store),
+):
+    case = await _proxy(
         "transaction", f"/internal/v1/transfers/{transfer_id}", request, method="GET"
     )
+    return _protect(case, store)
 
 
 @router.get("/transfers/{transfer_id}/evidence", response_model=TransferEvidenceContract)
@@ -184,13 +221,15 @@ async def normalized_evidence(
     transfer_id: str,
     request: Request,
     _: str = Depends(authenticated_subject),
+    store: DemoSessionStore = Depends(get_demo_store),
 ):
-    return await _proxy(
+    case = await _proxy(
         "transaction",
         f"/internal/v1/transfers/{transfer_id}/evidence",
         request,
         method="GET",
     )
+    return _protect(case, store)
 
 
 @router.get("/transfers/{transfer_id}/evidence/export", response_model=TransferEvidenceExport)
@@ -198,13 +237,18 @@ async def export_evidence(
     transfer_id: str,
     request: Request,
     _: str = Depends(authenticated_subject),
+    store: DemoSessionStore = Depends(get_demo_store),
 ):
-    return await _proxy(
+    export = await _proxy(
         "transaction",
         f"/internal/v1/transfers/{transfer_id}/evidence/export",
         request,
         method="GET",
     )
+    # Changing the text would break the export's checksum, so wait for the reveal.
+    if is_sealed_payment(_key(export["evidence"]), store):
+        raise HTTPException(status_code=409, detail="Export is available after the reveal")
+    return export
 
 
 @router.get("/transfers/{transfer_id}/intelligence")
@@ -212,12 +256,13 @@ async def transfer_intelligence(
     transfer_id: str,
     request: Request,
     _: str = Depends(authenticated_subject),
+    store: DemoSessionStore = Depends(get_demo_store),
 ):
     transfer_evidence = await _proxy(
         "transaction", f"/internal/v1/transfers/{transfer_id}", request, method="GET"
     )
     return build_transfer_intelligence(
-        transfer_evidence,
+        _protect(transfer_evidence, store),
         get_live_telemetry_buffer(),
         get_frozen_artifacts(),
     )
@@ -233,6 +278,7 @@ async def explain_transfer_case(
     request: Request,
     _: dict = Depends(authenticated_identity),
     assistant: GroundedIncidentAssistant = Depends(get_incident_assistant),
+    store: DemoSessionStore = Depends(get_demo_store),
 ):
     """Explain one authorized case without performing any operational action."""
     normalized = await _proxy(
@@ -247,6 +293,7 @@ async def explain_transfer_case(
         request,
         method="GET",
     )
+    normalized, raw = _protect(normalized, store), _protect(raw, store)
     try:
         intelligence = build_transfer_intelligence(
             raw,
@@ -276,8 +323,16 @@ async def reviewed_retry(
     transfer_id: str,
     review: TransferReview,
     request: Request,
-    _: str = Depends(authenticated_subject),
+    identity: dict = Depends(authenticated_identity),
+    store: DemoSessionStore = Depends(get_demo_store),
 ):
+    # Customers are rejected before anything about the payment is looked up.
+    if identity["role"] != "engineer":
+        raise HTTPException(status_code=403, detail="Engineer role required")
+    case = await _proxy(
+        "transaction", f"/internal/v1/transfers/{transfer_id}", request, method="GET"
+    )
+    await require_not_unfinished_demo(_key(case), store)
     return await _proxy(
         "transaction", f"/internal/v1/transfers/{transfer_id}/resume", request, review.model_dump()
     )

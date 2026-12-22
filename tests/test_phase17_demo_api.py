@@ -25,6 +25,14 @@ class FakeAssistant:
         }
 
 
+class FakeDatabase:
+    async def service_activity(self, _service):
+        return None
+
+    async def payment_records(self, _key):
+        return {"transfers": 1, "ledger_records": 1}
+
+
 def evidence(*, recovered: bool = False):
     return {
         "schema_version": "1.0",
@@ -88,6 +96,8 @@ def test_fault_demo_requires_analysis_and_approval_before_recovery(tmp_path, mon
             balance = 99_000 if state["recovered"] and source else 100_000 if source else 1000
             if not state["recovered"] and not source:
                 balance = 0
+            if payload["account_number"].startswith("FW-HEALTH-CHECK"):
+                balance = 100
             return {"account_number": payload["account_number"], "balance_minor": balance}
         if path == "/internal/v1/transfers":
             return {"id": "transfer-1", "state": "REQUIRES_REVIEW"}
@@ -104,8 +114,15 @@ def test_fault_demo_requires_analysis_and_approval_before_recovery(tmp_path, mon
     monkeypatch.setattr(
         demo_api,
         "build_transfer_intelligence",
-        lambda *_: {"model": {"status": "WINDOW_NOT_READY"}, "ground_truth_used": False},
+        lambda *_, model_override: {"model": model_override, "ground_truth_used": False},
     )
+
+    async def passing_check(*_):
+        return {"passed": True, "attempts": [{"passed": True, "reason": "ok"}]}
+
+    monkeypatch.setattr(demo_api, "run_health_check", passing_check)
+    monkeypatch.setattr(demo_api, "BRIDGE_WAIT_SECONDS", 0.0)
+    monkeypatch.setattr("app.demo_evidence.LOG_WAIT_SECONDS", 0.0)
 
     app = FastAPI()
     app.include_router(demo_api.router)
@@ -115,6 +132,7 @@ def test_fault_demo_requires_analysis_and_approval_before_recovery(tmp_path, mon
     }
     app.dependency_overrides[demo_api.get_demo_store] = lambda: store
     app.dependency_overrides[demo_api.get_demo_fault_control] = lambda: control
+    app.dependency_overrides[demo_api.get_demo_database] = FakeDatabase
     app.dependency_overrides[demo_api.get_incident_assistant] = lambda: FakeAssistant()
     client = TestClient(app)
     headers = {"Authorization": "Bearer engineer-token"}
@@ -134,7 +152,7 @@ def test_fault_demo_requires_analysis_and_approval_before_recovery(tmp_path, mon
     executed = client.post(f"/api/v1/demo/sessions/{session_id}/execute", headers=headers)
     assert executed.status_code == 200
     assert executed.json()["session"]["state"] == "AWAITING_REVIEW"
-    assert control.read() is None
+    assert control.read() is not None  # the cause stays until the fix is applied
 
     blocked = client.post(
         f"/api/v1/demo/sessions/{session_id}/approve",
@@ -145,6 +163,18 @@ def test_fault_demo_requires_analysis_and_approval_before_recovery(tmp_path, mon
     analyzed = client.post(f"/api/v1/demo/sessions/{session_id}/analyze", headers=headers)
     assert analyzed.status_code == 200
     assert analyzed.json()["assistant"]["provenance"]["ground_truth_used"] is False
+    prediction = analyzed.json()["session"]["ai_prediction"]
+    assert (prediction["status"], prediction["label"]) == ("NOT_ENOUGH_TRAFFIC", None)
+    for action in ("apply-fix", "health-check"):
+        still_blocked = client.post(
+            f"/api/v1/demo/sessions/{session_id}/approve",
+            json={"note": "Reviewed the evidence and approved safe resume."},
+            headers=headers,
+        )
+        assert still_blocked.status_code == 409
+        done = client.post(f"/api/v1/demo/sessions/{session_id}/{action}", headers=headers)
+        assert done.status_code == 200, done.text
+    assert control.read() is None
     approved = client.post(
         f"/api/v1/demo/sessions/{session_id}/approve",
         json={"note": "Reviewed the evidence and approved safe resume."},

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import secrets
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -17,7 +18,7 @@ from uuid import uuid4
 from faultweave_common.logging import reset_correlation_context, set_correlation_context
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-DEMO_CONTRACT_VERSION = "19.1"
+DEMO_CONTRACT_VERSION = "20.0"
 DEMO_ROOT = Path(os.getenv("FAULTWEAVE_DEMO_ROOT", "/faultweave-demo"))
 FAULT_CONTROL_PATH = Path(os.getenv("FAULT_CONTROL_PATH", "/faultweave-control/active_fault.json"))
 BLIND_CHALLENGE_VERSION = "phase19a-v1"
@@ -36,6 +37,28 @@ BLIND_SCENARIO_IDS = (
     "account-response-timeout",
     "ledger-response-timeout",
     "account-error-response",
+)
+
+MYSTERY_VERSION = "mystery-v1"
+MYSTERY_SCENARIO_IDS = (
+    "payment-service-unavailable",
+    "ledger-service-unavailable",
+    "account-response-timeout",
+    "ledger-response-timeout",
+    "account-error-response",
+    "ledger-error-response",
+    "ledger-slow-database",
+    "ledger-database-lock",
+    "ledger-no-free-connections",
+)
+# The presenter needs time to explain. The fault still ends by itself in case
+# the laptop or gateway stops, but an ended timer never counts as a fix.
+FAULT_LIFETIME_SECONDS = 900
+HEALTH_CHECK_KEY_PREFIX = "healthcheck-"
+FINISHED_STATES = frozenset({"RECOVERED", "COMPLETED"})
+_TRANSFER_KEY = re.compile(r"^(demo-[a-zA-Z0-9]+)-transfer$")
+_REVEALING_TEXT = re.compile(
+    r"(?i)\s*(?:during|by|from)?\s*\b(?:a\s+)?controlled (?:fault|downstream timeout)"
 )
 
 
@@ -118,6 +141,58 @@ DEMO_SCENARIOS = MappingProxyType(
             expected_step="account_commit",
             expected_funds_status="UNKNOWN",
         ),
+        "ledger-error-response": _scenario(
+            scenario_id="ledger-error-response",
+            title="Ledger internal error",
+            summary="Money moves once, then Ledger answers with an internal error.",
+            fault_id="DOWNSTREAM_ERROR_BURST",
+            target="ledger",
+            intensity="high",
+            expected_step="ledger_posting",
+            expected_funds_status="COMMITTED",
+        ),
+        "ledger-slow-database": _scenario(
+            scenario_id="ledger-slow-database",
+            title="Ledger database is slow",
+            summary="The payment completes, but saving the Ledger record is slow.",
+            fault_id="DATABASE_HIGH_LATENCY",
+            target="ledger",
+            intensity="high",
+            expected_step=None,
+            expected_funds_status="COMMITTED",
+        ),
+        "ledger-database-lock": _scenario(
+            scenario_id="ledger-database-lock",
+            title="Ledger waits for a database lock",
+            summary="Money moves once, then Ledger is stuck behind a database lock.",
+            fault_id="DATABASE_LOCK_CONTENTION",
+            target="ledger",
+            intensity="high",
+            expected_step="ledger_posting",
+            expected_funds_status="COMMITTED",
+        ),
+        "ledger-no-free-connections": _scenario(
+            scenario_id="ledger-no-free-connections",
+            title="Ledger connection pool is full",
+            summary="Money moves once, but Ledger cannot get a database connection.",
+            fault_id="CONNECTION_POOL_EXHAUSTION",
+            target="ledger",
+            intensity="high",
+            expected_step="ledger_posting",
+            expected_funds_status="COMMITTED",
+        ),
+    }
+)
+
+# Used only after a reveal, to mark the diagnosis right or wrong.
+_TRUE_CAUSE = MappingProxyType(
+    {
+        "SERVICE_UNAVAILABLE": "SERVICE_DOWN",
+        "DOWNSTREAM_ERROR_BURST": "INTERNAL_ERROR",
+        "DOWNSTREAM_TIMEOUT": "NO_REPLY",
+        "DATABASE_HIGH_LATENCY": "SLOW_DATABASE",
+        "DATABASE_LOCK_CONTENTION": "DATABASE_LOCK",
+        "CONNECTION_POOL_EXHAUSTION": "NO_FREE_CONNECTIONS",
     }
 )
 
@@ -125,7 +200,7 @@ DEMO_SCENARIOS = MappingProxyType(
 class DemoSessionCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["CONTROLLED", "BLIND_RANDOM"] = "CONTROLLED"
+    mode: Literal["CONTROLLED", "MYSTERY", "BLIND_RANDOM"] = "CONTROLLED"
     scenario_id: str | None = None
     source_account_number: str = Field(default="FW-DEMO-001", min_length=3, max_length=40)
     destination_account_number: str | None = Field(default=None, min_length=3, max_length=40)
@@ -147,6 +222,8 @@ class DemoSessionCreate(BaseModel):
             raise ValueError("controlled mode requires scenario_id")
         if self.mode == "BLIND_RANDOM" and self.scenario_id is not None:
             raise ValueError("blind random mode selects the scenario on the server")
+        if self.mode == "MYSTERY" and self.scenario_id is not None:
+            raise ValueError("mystery mode selects the fault on the server")
         return self
 
 
@@ -230,6 +307,8 @@ def _selector_pool(selector_version: str) -> tuple[str, ...]:
         return BLIND_SCENARIO_IDS
     if selector_version == MODEL_READY_SELECTOR_VERSION:
         return MODEL_READY_BLIND_SCENARIO_IDS
+    if selector_version == MYSTERY_VERSION:
+        return MYSTERY_SCENARIO_IDS
     raise ValueError("unknown blind selector version")
 
 
@@ -271,9 +350,11 @@ def verify_blind_commitment(challenge: dict[str, Any], scenario_id: str) -> bool
 
 def new_session(payload: DemoSessionCreate, created_by: str) -> dict[str, Any]:
     challenge: dict[str, Any] | None = None
-    if payload.mode == "BLIND_RANDOM":
+    if payload.mode in {"BLIND_RANDOM", "MYSTERY"}:
         selector_version = (
-            MODEL_READY_SELECTOR_VERSION
+            MYSTERY_VERSION
+            if payload.mode == "MYSTERY"
+            else MODEL_READY_SELECTOR_VERSION
             if os.getenv("FAULTWEAVE_MODEL_READY_BLIND_POOL", "0") == "1"
             else BLIND_CHALLENGE_VERSION
         )
@@ -328,6 +409,9 @@ def new_session(payload: DemoSessionCreate, created_by: str) -> dict[str, Any]:
         "created_at": now,
         "updated_at": now,
         "analysis_status": "NOT_REQUESTED",
+        "diagnosis": None,
+        "fix": {"status": "NOT_APPLIED", "applied_at": None},
+        "health_check": {"status": "NOT_RUN", "attempts": []},
         "approval": None,
         "verification": None,
         "snapshots": {},
@@ -340,6 +424,8 @@ def new_session(payload: DemoSessionCreate, created_by: str) -> dict[str, Any]:
         (
             "Blind challenge committed on the server; its scenario remains sealed."
             if payload.mode == "BLIND_RANDOM"
+            else "Mystery fault locked in on the server. It stays hidden until the reveal."
+            if payload.mode == "MYSTERY"
             else "Demo case prepared; no transfer or fault has executed yet."
         ),
     )
@@ -378,13 +464,15 @@ class DemoFaultControl:
             return None
         return value
 
-    def arm(self, session: dict[str, Any], *, duration_seconds: int = 90) -> dict[str, Any]:
+    def arm(
+        self, session: dict[str, Any], *, duration_seconds: int = FAULT_LIFETIME_SECONDS
+    ) -> dict[str, Any]:
         scenario = session["scenario"]
         if scenario["fault_id"] is None:
             raise ValueError("normal scenario has no fault to arm")
         active = self.read()
         if active is not None and active.get("run_id") != session["session_id"]:
-            raise RuntimeError("another controlled fault is already active")
+            raise RuntimeError("another demo fault is already active")
         now = datetime.now(UTC)
         activation = {
             "schema_version": "1.0",
@@ -406,7 +494,7 @@ class DemoFaultControl:
         )
         if active is None and self.path.exists():
             temporary.unlink(missing_ok=True)
-            raise RuntimeError("another controlled fault became active")
+            raise RuntimeError("another demo fault became active")
         os.replace(temporary, self.path)
         return activation
 
@@ -425,6 +513,45 @@ class DemoFaultControl:
         self.path.unlink(missing_ok=True)
 
 
+def session_id_for_key(idempotency_key: Any) -> str | None:
+    """Return the demo session that owns a transfer, using its idempotency key."""
+    match = _TRANSFER_KEY.fullmatch(str(idempotency_key or ""))
+    return match.group(1) if match else None
+
+
+def is_health_check_key(idempotency_key: Any) -> bool:
+    return str(idempotency_key or "").startswith(HEALTH_CHECK_KEY_PREFIX)
+
+
+def is_sealed(session: dict[str, Any]) -> bool:
+    challenge = session.get("challenge")
+    return isinstance(challenge, dict) and challenge.get("revealed_at") is None
+
+
+def neutral_text(value: Any) -> Any:
+    """Remove wording that says a failure was injected. Facts are kept."""
+    if isinstance(value, dict):
+        return {key: neutral_text(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [neutral_text(item) for item in value]
+    return _REVEALING_TEXT.sub("", value) if isinstance(value, str) else value
+
+
+def timer_ended(session: dict[str, Any], *, now: datetime | None = None) -> bool:
+    """True when the fault ran out by itself before anyone applied the fix."""
+    activation = session.get("activation") or {}
+    if (
+        session.get("mode") == "BLIND_RANDOM"
+        or activation.get("cleared_at") is not None
+        or not activation.get("expires_at")
+        or (session.get("fix") or {}).get("status") == "APPLIED"
+        or session["state"] in {"TIMER_ENDED", "ABANDONED", "EXECUTION_ERROR", "RECOVERED"}
+    ):
+        return False
+    expires = datetime.fromisoformat(str(activation["expires_at"]).replace("Z", "+00:00"))
+    return expires <= (now or datetime.now(UTC))
+
+
 def _request_id(session_id: str, action: str, *, force_error_bucket: bool) -> str:
     for sequence in range(1, 10_000):
         candidate = f"{session_id}-{action}-{sequence:04d}"
@@ -432,6 +559,11 @@ def _request_id(session_id: str, action: str, *, force_error_bucket: bool) -> st
         if not force_error_bucket or bucket < 0.9:
             return candidate
     raise RuntimeError("unable to create a controlled request identity")
+
+
+def demo_request_id(session_id: str, action: str) -> str:
+    """The request ID ``demo_correlation`` uses when ``force_error_bucket`` is set."""
+    return _request_id(session_id, action, force_error_bucket=True)
 
 
 @contextmanager
@@ -467,13 +599,17 @@ def public_session(session: dict[str, Any]) -> dict[str, Any]:
         challenge.pop("secret_nonce", None)
         if challenge.get("revealed_at") is None:
             result.pop("activation", None)
-            if result.get("state") == "FAULT_ARMED":
+            if result.get("state") in {"FAULT_ARMED", "EXECUTING"}:
                 result["state"] = "RUNNING"
+            mystery = result.get("mode") == "MYSTERY"
             result["scenario"] = {
-                "scenario_id": "SEALED_RANDOM_CHALLENGE",
-                "title": "Blind random challenge",
+                "scenario_id": "SEALED_MYSTERY_FAULT" if mystery else "SEALED_RANDOM_CHALLENGE",
+                "title": "Mystery fault" if mystery else "Blind random challenge",
                 "summary": (
-                    "The backend committed one verified scenario. Its identity remains sealed "
+                    "The server picked one of 9 faults and locked its choice. It stays hidden "
+                    "until the diagnosis is saved."
+                    if mystery
+                    else "The backend committed one verified scenario. Its identity remains sealed "
                     "until evidence analysis is complete."
                 ),
                 "fault_id": None,
@@ -483,7 +619,67 @@ def public_session(session: dict[str, Any]) -> dict[str, Any]:
                 "expected_funds_status": "SEALED",
                 "recommended": True,
             }
+            result = neutral_text(result)
+    # The trained AI and the evidence rules are always reported separately.
+    result["ai_prediction"] = _ai_prediction(snapshots)
     return result
+
+
+def _ai_prediction(snapshots: dict[str, Any]) -> dict[str, Any]:
+    model = (snapshots.get("intelligence") or {}).get("model") or {}
+    label = ((model.get("result") or {}).get("classification") or {}).get("label")
+    evaluated = model.get("status") == "EVALUATED"
+    return {
+        "source": "TRAINED_AI_MODEL",
+        "status": "EVALUATED" if evaluated else "NOT_ENOUGH_TRAFFIC",
+        "label": label if evaluated else None,
+        "detail": (
+            "Prediction from 60 seconds of traffic."
+            if evaluated
+            else "The trained AI needs 60 seconds of traffic. One payment is not enough."
+        ),
+    }
+
+
+def build_mystery_comparison(session: dict[str, Any]) -> dict[str, Any]:
+    """Compare the already saved diagnosis with the real fault, right or wrong."""
+    if session.get("mode") != "MYSTERY" or not session.get("challenge"):
+        raise ValueError("session is not a mystery fault")
+    scenario = session["scenario"]
+    if not verify_blind_commitment(session["challenge"], scenario["scenario_id"]):
+        raise RuntimeError("mystery fault commitment verification failed")
+    diagnosis = session.get("diagnosis")
+    if not diagnosis:
+        raise ValueError("diagnose the payment before the reveal")
+    real_cause = _TRUE_CAUSE[scenario["fault_id"]]
+    real_service = str(scenario["target"]).rsplit("->", 1)[-1]
+    cause_right = diagnosis["cause"] == real_cause
+    service_right = diagnosis["service"] == real_service
+    return {
+        "commitment_verified": True,
+        "real": {
+            "title": scenario["title"],
+            "scenario_id": scenario["scenario_id"],
+            "fault_id": scenario["fault_id"],
+            "cause": real_cause,
+            "service": real_service,
+        },
+        "diagnosed": {
+            "title": diagnosis["title"],
+            "cause": diagnosis["cause"],
+            "service": diagnosis["service"],
+            "confidence": diagnosis["confidence"],
+        },
+        "cause_correct": cause_right,
+        "service_correct": service_right,
+        "result": (
+            "CORRECT"
+            if cause_right and service_right
+            else "UNKNOWN"
+            if diagnosis["cause"] == "UNKNOWN"
+            else "WRONG"
+        ),
+    }
 
 
 def build_blind_comparison(session: dict[str, Any]) -> dict[str, Any]:

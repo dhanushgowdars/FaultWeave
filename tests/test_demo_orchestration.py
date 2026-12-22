@@ -24,6 +24,10 @@ def test_catalog_has_normal_primary_and_secondary_cases() -> None:
         "account-response-timeout",
         "ledger-response-timeout",
         "account-error-response",
+        "ledger-error-response",
+        "ledger-slow-database",
+        "ledger-database-lock",
+        "ledger-no-free-connections",
     )
     assert sum(item.recommended for item in DEMO_SCENARIOS.values()) == 3
     assert DEMO_SCENARIOS["ledger-service-unavailable"].expected_funds_status == "COMMITTED"

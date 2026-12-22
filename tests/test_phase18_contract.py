@@ -1,7 +1,7 @@
 from app.demo_orchestration import DEMO_SCENARIOS, DemoSessionCreate, DemoSessionStore, new_session
 
 
-def test_phase18_exposes_six_runs_and_seven_investigation_states(tmp_path) -> None:
+def test_demo_exposes_ten_runs_and_eleven_investigation_states(tmp_path) -> None:
     expected_scenarios = {
         "normal-transfer",
         "payment-service-unavailable",
@@ -9,12 +9,16 @@ def test_phase18_exposes_six_runs_and_seven_investigation_states(tmp_path) -> No
         "account-response-timeout",
         "ledger-response-timeout",
         "account-error-response",
+        "ledger-error-response",
+        "ledger-slow-database",
+        "ledger-database-lock",
+        "ledger-no-free-connections",
     }
     assert set(DEMO_SCENARIOS) == expected_scenarios
 
     investigation_states = [(scenario_id, "after_execution") for scenario_id in expected_scenarios]
     investigation_states.append(("ledger-service-unavailable", "after_recovery"))
-    assert len(investigation_states) == 7
+    assert len(investigation_states) == 11
 
     session = new_session(
         DemoSessionCreate(

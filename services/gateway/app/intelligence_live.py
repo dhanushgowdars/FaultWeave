@@ -395,6 +395,11 @@ class LiveTelemetryBuffer:
                 "independent_requests_observed": self._explicit_request_mode,
             }
 
+    def events_for_run(self, run_id: str) -> list[dict[str, Any]]:
+        """Return the buffered service events of one run, oldest first."""
+        with self._lock:
+            return [dict(event) for _, _, event in self._events if event.get("run_id") == run_id]
+
     def snapshot(
         self,
         window_seconds: int,
