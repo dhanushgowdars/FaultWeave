@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from types import SimpleNamespace
 
 import pytest
 from app import demo_api, demo_orchestration
@@ -37,7 +38,43 @@ def _engineer_app(store: DemoSessionStore, control: DemoFaultControl) -> FastAPI
     }
     app.dependency_overrides[demo_api.get_demo_store] = lambda: store
     app.dependency_overrides[demo_api.get_demo_fault_control] = lambda: control
+    app.dependency_overrides[demo_api.get_demo_workload_runner] = _InstantWorkload
     return app
+
+
+class _InstantWorkload:
+    config = SimpleNamespace(
+        baseline_seconds=15.0,
+        challenge_seconds=30.0,
+        recovery_seconds=20.0,
+    )
+    profile = {
+        "baseline_seconds": 15.0,
+        "challenge_seconds": 30.0,
+        "recovery_seconds": 20.0,
+        "total_seconds": 65.0,
+        "requests_per_second": 3.0,
+        "traffic_path": "test",
+        "financial_scope": "isolated_simulated_transactions",
+    }
+
+    async def run_phase(self, _session_id, phase, duration_seconds):
+        return {
+            "phase": phase,
+            "duration_seconds": duration_seconds,
+            "request_count": 3,
+            "successful_count": 3,
+            "affected_count": 0,
+            "success_rate": 1.0,
+            "server_error_count": 0,
+            "transport_error_count": 0,
+        }
+
+    async def require_recent_events(self, _phase_started_at):
+        return {"window_seconds": 10, "event_count": 3, "request_count": 3}
+
+    async def require_model_window(self):
+        return {"window_seconds": 60, "event_count": 18, "request_count": 18}
 
 
 def test_blind_contract_rejects_client_selected_scenario() -> None:
@@ -186,3 +223,41 @@ def test_reveal_verifies_commitment_after_analysis(tmp_path, monkeypatch) -> Non
     repeated = client.post(f"/api/v1/demo/sessions/{session['session_id']}/reveal", headers=headers)
     assert repeated.status_code == 200
     assert repeated.json()["comparison"] == body["comparison"]
+
+
+def test_blind_analysis_fails_closed_without_evaluated_model(tmp_path, monkeypatch) -> None:
+    nonce = _nonce_for("normal-transfer")
+    monkeypatch.setattr(demo_orchestration.secrets, "token_hex", lambda _: nonce)
+    store = DemoSessionStore(tmp_path / "demo")
+    control = DemoFaultControl(tmp_path / "fault" / "active_fault.json")
+    session = new_session(DemoSessionCreate(mode="BLIND_RANDOM"), "private-engineer")
+    session["state"] = "COMPLETED"
+    session["transfer_id"] = "transfer-model-not-ready"
+    session["analysis_status"] = "WINDOW_READY"
+    store.save(session)
+
+    async def evidence(*_args, **_kwargs):
+        return {"id": "transfer-model-not-ready", "timeline": [], "case_history": {}}
+
+    monkeypatch.setattr(demo_api, "_normalized_evidence", evidence)
+    monkeypatch.setattr(demo_api, "_raw_evidence", evidence)
+    monkeypatch.setattr(
+        demo_api,
+        "build_transfer_intelligence",
+        lambda *_: {
+            "decision_authority": {"ground_truth_used": False},
+            "model": {"status": "WINDOW_NOT_READY", "result": None},
+        },
+    )
+    monkeypatch.setattr(demo_api, "get_live_telemetry_buffer", lambda: object())
+    monkeypatch.setattr(demo_api, "get_frozen_artifacts", lambda: object())
+    client = TestClient(_engineer_app(store, control))
+
+    response = client.post(
+        f"/api/v1/demo/sessions/{session['session_id']}/analyze",
+        headers={"Authorization": "Bearer engineer-token"},
+    )
+
+    assert response.status_code == 409
+    assert "requires an evaluated frozen-model window" in response.json()["detail"]
+    assert store.load(session["session_id"])["analysis_status"] == "WINDOW_READY"
