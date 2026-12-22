@@ -4,6 +4,7 @@ import type {
   DemoSession,
   LoginResponse,
   PaymentFormValue,
+  Readiness,
   TransferEvidence,
 } from "./types";
 
@@ -30,14 +31,21 @@ export class FaultWeaveApi {
     headers.set("Accept", "application/json");
     if (init.body) headers.set("Content-Type", "application/json");
     if (this.token) headers.set("Authorization", `Bearer ${this.token}`);
-    const response = await fetch(`${API_BASE}${path}`, { ...init, headers });
+    let response: Response;
+    try {
+      response = await fetch(`${API_BASE}${path}`, { ...init, headers });
+    } catch {
+      throw new ApiError("", 0);
+    }
     if (!response.ok) {
-      let message = `Request failed with HTTP ${response.status}`;
+      // An empty message means that no FaultWeave service wrote this answer.
+      let message = "";
       try {
-        const value = (await response.json()) as { detail?: string };
-        if (value.detail) message = value.detail;
+        const value = (await response.json()) as { detail?: unknown };
+        if (typeof value.detail === "string") message = value.detail;
+        else if (value.detail) message = "Some payment details are not valid. Check the form.";
       } catch {
-        // Preserve the status-based message when the response is not JSON.
+        // Not JSON: the local web server could not reach the gateway.
       }
       throw new ApiError(message, response.status);
     }
@@ -76,6 +84,26 @@ export class FaultWeaveApi {
       method: "POST",
       body: JSON.stringify(value),
     });
+  }
+
+  readiness() {
+    return this.request<Readiness>("/api/v1/demo/readiness");
+  }
+
+  startNew(sessionId: string | null) {
+    const query = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+    return this.request<{ ready: boolean; fault_cleared: boolean; closed_sessions: string[] }>(
+      `/api/v1/demo/start-new${query}`,
+      { method: "POST" },
+    );
+  }
+
+  /** Find the payment of a demo while it is still running. */
+  async findTransferId(idempotencyKey: string) {
+    const response = await this.request<{ items: Array<{ id: string }> }>(
+      `/api/v1/transfers/search?field=idempotency_key&value=${encodeURIComponent(idempotencyKey)}`,
+    );
+    return response.items[0]?.id ?? null;
   }
 
   getSession(sessionId: string) {

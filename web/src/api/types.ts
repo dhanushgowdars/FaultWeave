@@ -50,9 +50,52 @@ export interface DemoEvent {
   detail: string;
 }
 
+export interface Diagnosis {
+  cause: string;
+  title: string;
+  service: string | null;
+  confidence: "HIGH" | "MEDIUM" | "LOW" | "NONE";
+  evidence: string[];
+  missing_evidence: string[];
+  other_possible_causes: string[];
+  collected_at?: string;
+  method?: string;
+  is_trained_ai?: boolean;
+  observed?: {
+    affected_service?: string | null;
+    calling_service?: string | null;
+    status_code?: number | null;
+    error_type?: string | null;
+    response_ms?: number | null;
+  };
+}
+
+/** Balances and counts for this payment only. */
+export interface MoneySnapshot {
+  source_before_minor: number;
+  source_after_minor: number;
+  destination_before_minor: number;
+  destination_after_minor: number;
+  transfer_count: number | null;
+  ledger_record_count: number | null;
+  record_saved: boolean | null;
+}
+
+export interface Readiness {
+  ready: boolean;
+  problems: string[];
+  telemetry_bridge: { status: string; message: string };
+  database_check: string;
+  fault_active: boolean;
+}
+
 export interface DemoSession {
   contract_version: string;
   session_id: string;
+  mode?: "CONTROLLED" | "MYSTERY" | "BLIND_RANDOM";
+  activation?: { armed_at: string; expires_at: string; cleared_at: string | null } | null;
+  diagnosis?: Diagnosis | null;
+  fix?: { status: string; applied_at?: string } | null;
   state: string;
   scenario: DemoScenario;
   transfer: DemoTransferInput;
@@ -78,6 +121,8 @@ export interface DemoSession {
     assistant?: AssistantResponse;
     balances_before?: Record<string, unknown>;
     balances_after?: Record<string, unknown>;
+    money_after_execution?: MoneySnapshot;
+    money_after_recovery?: MoneySnapshot;
   };
   events: DemoEvent[];
 }
@@ -189,9 +234,10 @@ export interface AnalysisResponse {
 }
 
 export interface PaymentFormValue {
-  scenario_id: string;
+  mode: "CONTROLLED" | "MYSTERY";
+  /** Left out for a mystery fault: the server picks it. */
+  scenario_id?: string;
   source_account_number: string;
-  destination_account_number: string;
   amount_minor: number;
   currency: "INR";
   sender_name: string;

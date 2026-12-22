@@ -11,7 +11,7 @@ import {
 import type { PageName } from "../api/types";
 
 const items: Array<{ page: PageName; label: string; icon: typeof Activity }> = [
-  { page: "overview", label: "System overview", icon: LayoutDashboard },
+  { page: "overview", label: "Overview", icon: LayoutDashboard },
   { page: "demo", label: "Live demonstration", icon: Activity },
   { page: "investigation", label: "Investigation", icon: FileSearch },
   { page: "evidence", label: "Case evidence", icon: ClipboardCheck },
@@ -33,7 +33,7 @@ export function Sidebar({
   return (
     <aside className="sidebar">
       <div className="brand">
-        <div className="brand-mark"><span /><span /><span /></div>
+        <div className="brand-mark letter">F</div>
         <div><strong>FaultWeave</strong><small>Command Center</small></div>
       </div>
       <div className="nav-label">Demonstration</div>
@@ -47,7 +47,7 @@ export function Sidebar({
             className={page === itemPage ? "active" : ""}
             onClick={() => onNavigate(itemPage)}
             disabled={disabled}
-            title={disabled ? "Run the first workflow to unlock this page" : undefined}
+            title={disabled ? "Run a payment first" : undefined}
           >
             <Icon size={18} strokeWidth={1.8} />
             <span>{label}</span>
@@ -58,10 +58,10 @@ export function Sidebar({
       </nav>
       <div className="sidebar-trust">
         <span className="trust-dot" />
-        <div><strong>Evidence-first</strong><small>No automatic recovery</small></div>
+        <div><strong>Evidence-first</strong><small>FaultWeave never recovers a payment by itself.</small></div>
       </div>
       <button className="logout-button" onClick={onLogout}>
-        <LogOut size={16} /> End engineer session
+        <LogOut size={16} /> Log out
       </button>
     </aside>
   );

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertTriangle, ArrowRight, CheckCircle2, LoaderCircle, LockKeyhole, Server } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, CheckCircle2, RotateCcw } from "lucide-react";
 
 import { ApiError, FaultWeaveApi } from "./api/client";
 import type {
@@ -11,164 +11,303 @@ import type {
   PaymentFormValue,
   TransferEvidence,
 } from "./api/types";
-import { ArchitectureWorkflow } from "./components/ArchitectureWorkflow";
-import { EventTimeline } from "./components/EventTimeline";
-import { PaymentBuilder } from "./components/PaymentBuilder";
+import { ErrorBoundary } from "./components/ErrorBoundary";
+import { FaultTimer } from "./components/FaultTimer";
+import { ServicesBadge } from "./components/ServicesBadge";
 import { Sidebar } from "./components/Sidebar";
-import { Badge, SectionHeading } from "./components/ui";
-import { fundsLabel, latestEvidence, stateLabel, unifyEvents } from "./lib/presentation";
-import {
-  ACTIVE_CASE_KEY,
-  clearCurrentDemo,
-  currentDemoSessions,
-  readCurrentCaseIds,
-  rememberCurrentCase,
-} from "./lib/demoHistory";
+import { faultDeadline, isRunning, isSealed, isUnfinished } from "./lib/demoCase";
+import { ACTIVE_CASE_KEY, clearCurrentDemo, readCurrentCaseIds, rememberCurrentCase } from "./lib/demoHistory";
+import { friendlyError, NO_GATEWAY } from "./lib/errors";
+import { buildJourney } from "./lib/journey";
+import { latestEvidence } from "./lib/presentation";
+import { DemoPage, type ReadinessState, type RunPhase } from "./pages/DemoPage";
 import { EvaluationPage } from "./pages/EvaluationPage";
 import { EvidencePage } from "./pages/EvidencePage";
 import { IntelligencePage } from "./pages/IntelligencePage";
 import { InvestigationPage } from "./pages/InvestigationPage";
+import { LoginPage } from "./pages/LoginPage";
 import { OverviewPage } from "./pages/OverviewPage";
 
 const TOKEN_KEY = "faultweave.engineer.token";
-const REPLAY_MS = Number(import.meta.env.VITE_EVENT_REPLAY_MS ?? 2000);
+const PAGE_KEY = "faultweave.page";
+const REPLAY_MS = 1500;
+const PROGRESS_MS = 700;
+/** A payment that is still running after this long was interrupted. */
+const INTERRUPTED_MS = 90_000;
 const CASE_PAGES: PageName[] = ["investigation", "evidence", "intelligence"];
+const PAGE_TITLES: Record<PageName, string> = {
+  overview: "Overview",
+  demo: "Live demonstration",
+  investigation: "Investigation",
+  evidence: "Case evidence",
+  intelligence: "Intelligence",
+  evaluation: "Evaluation",
+};
 
-function wait(milliseconds: number) {
-  return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
-}
-
-function LoginPage({ onLogin, error, busy }: { onLogin: (username: string, password: string) => void; error: string | null; busy: boolean }) {
-  const [username, setUsername] = useState("engineer");
-  const [password, setPassword] = useState("faultweave-engineer");
-  return <main className="login-page"><section className="login-story"><div className="brand large"><div className="brand-mark"><span /><span /><span /></div><div><strong>FaultWeave</strong><small>Evidence-first incident intelligence</small></div></div><div><Badge tone="info">JUDGE DEMONSTRATION</Badge><h1>Follow the money.<br /><em>Find the first failure.</em></h1><p>Run a genuine account-to-account transfer, preserve the exact evidence, obtain a grounded explanation and require a human decision before recovery.</p></div><div className="login-points"><div><CheckCircle2 /><span><strong>Six real backend cases</strong>One normal transfer and five controlled faults</span></div><div><CheckCircle2 /><span><strong>Seven investigation states</strong>Including post-recovery analysis</span></div><div><CheckCircle2 /><span><strong>No fake recovery</strong>Every mutation uses the protected API</span></div></div></section><section className="login-card card"><div className="login-icon"><LockKeyhole /></div><span className="eyebrow">Engineer access</span><h2>Open the command center</h2><p>Credentials are validated by the real Authentication service. Only the engineer role can control demonstrations.</p><form onSubmit={(event) => { event.preventDefault(); onLogin(username, password); }}><label>Username<input value={username} onChange={(event) => setUsername(event.target.value)} autoComplete="username" /></label><label>Password<input type="password" value={password} onChange={(event) => setPassword(event.target.value)} autoComplete="current-password" /></label>{error && <div className="error-banner"><AlertTriangle size={17} />{error}</div>}<button className="button primary full" disabled={busy}>{busy ? <><LoaderCircle className="spin" size={17} />Authenticating…</> : <>Enter command center <ArrowRight size={17} /></>}</button></form><div className="local-note"><Server size={16} /><p>This is a controlled local research environment. It does not connect to a real bank or payment network.</p></div></section></main>;
-}
-
-function DemoPage({
-  scenarios,
-  session,
-  evidence,
-  replayIndex,
-  phase,
-  busy,
-  onRun,
-  onNavigate,
-}: {
-  scenarios: DemoScenario[];
-  session: DemoSession | null;
-  evidence: TransferEvidence | null;
-  replayIndex: number;
-  phase: string;
-  busy: boolean;
-  onRun: (value: PaymentFormValue) => void;
-  onNavigate: (page: PageName) => void;
-}) {
-  const visibleEvidence = evidence ? { ...evidence, timeline: evidence.timeline.slice(0, Math.max(0, replayIndex + 1)) } : null;
-  const events = unifyEvents(session?.events, visibleEvidence?.timeline);
-  const failure = evidence?.timeline.find((event) => ["FAILED", "ERROR"].includes(event.status.toUpperCase()))
-    ?? evidence?.case_history.failures.at(0);
-  return <div className="page-stack"><SectionHeading eyebrow="Live banking demonstration" title="Enter one payment. Watch verified evidence unfold." description="The workflow calls the real Phase 17 backend. It waits for persisted results, then replays those exact events at a readable two-second pace." /><PaymentBuilder scenarios={scenarios} disabled={busy} onSubmit={onRun} /><ArchitectureWorkflow session={session} evidence={evidence} replayIndex={replayIndex} phase={phase} /><section className="demo-lower"><div className="card event-card"><div className="card-header"><div><span className="eyebrow">Exact event order</span><h2>Persisted transaction timeline</h2></div><Badge tone={events.length ? "success" : "neutral"}>{events.length} visible events</Badge></div><EventTimeline events={events} /></div><aside className="card live-result"><span className="eyebrow">Current result</span><h2>{session ? stateLabel(session.state) : "NOT STARTED"}</h2><div className="result-fact"><span>Money</span><strong>{fundsLabel(evidence?.funds_status)}</strong></div><div className="result-fact"><span>First failure</span><strong>{failure ? `${String(failure.service ?? "service")} · ${String(failure.step ?? "step")}` : evidence ? "None recorded" : "Waiting for evidence"}</strong></div><div className="result-fact"><span>AI analysis</span><strong>{session?.analysis_status === "READY" ? "Grounded explanation ready" : "Not requested or still running"}</strong></div><div className="result-fact"><span>Automatic recovery</span><strong>Disabled</strong></div>{session?.analysis_status === "READY" && <button className="button primary full" onClick={() => onNavigate("investigation")}>Open this investigation <ArrowRight size={16} /></button>}{evidence && <button className="button secondary full" onClick={() => onNavigate("evidence")}>Inspect case evidence</button>}<p className="truth-note">A green diagram node means a returned event confirmed success. A red node means the evidence API persisted a failure.</p></aside></section></div>;
+function savedPage(): PageName {
+  const saved = sessionStorage.getItem(PAGE_KEY);
+  return saved !== null && saved in PAGE_TITLES ? (saved as PageName) : "overview";
 }
 
 export default function App() {
   const [token, setToken] = useState<string | null>(() => sessionStorage.getItem(TOKEN_KEY));
   const api = useMemo(() => new FaultWeaveApi(token), [token]);
-  const [page, setPage] = useState<PageName>("overview");
+  const [page, setPage] = useState<PageName>(savedPage);
   const [scenarios, setScenarios] = useState<DemoScenario[]>([]);
   const [sessions, setSessions] = useState<DemoSession[]>([]);
-  const [, setCaseIds] = useState<string[]>(() => readCurrentCaseIds());
   const [session, setSession] = useState<DemoSession | null>(null);
   const [evidence, setEvidence] = useState<TransferEvidence | null>(null);
   const [assistant, setAssistant] = useState<AssistantResponse | null>(null);
   const [intelligence, setIntelligence] = useState<IntelligenceResult | null>(null);
-  const [phase, setPhase] = useState("idle");
-  const [replayIndex, setReplayIndex] = useState(-1);
+  const [phase, setPhase] = useState<RunPhase>("idle");
+  const [runStartedAt, setRunStartedAt] = useState<number | null>(null);
+  const [replay, setReplay] = useState<number | null>(null);
+  const [readiness, setReadiness] = useState<ReadinessState>({ status: "checking", value: null, message: null });
+  const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [backendReady, setBackendReady] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [approvalNote, setApprovalNote] = useState("Reviewed persisted failure, money status and duplicate-protection evidence; approve safe same-transfer recovery.");
+  const [approvalNote, setApprovalNote] = useState("I checked the failure, the money and the health check. Resume the same payment.");
+  // Answers for a case that is no longer open must be ignored.
+  const openCase = useRef<string | null>(null);
 
   const handleFailure = useCallback((caught: unknown) => {
-    const message = caught instanceof Error ? caught.message : "Unexpected command-center error";
-    setError(message);
+    setError(friendlyError(caught));
     setNotice(null);
-    setBusy(false);
-    setPhase("idle");
     if (caught instanceof ApiError && caught.status === 401) {
+      // The case stays remembered, so it opens again after the next login.
       sessionStorage.removeItem(TOKEN_KEY);
       setToken(null);
     }
   }, []);
 
-  const refreshHistory = useCallback(async (visibleCaseIds = readCurrentCaseIds()) => {
-    const values = await api.sessions();
-    const visible = currentDemoSessions(values, visibleCaseIds);
-    setSessions(visible);
-    return visible;
+  const showCase = useCallback((next: DemoSession | null, nextEvidence: TransferEvidence | null) => {
+    openCase.current = next?.session_id ?? null;
+    setSession(next);
+    setEvidence(nextEvidence);
+    setAssistant(next?.snapshots.assistant ?? null);
+    setIntelligence(next?.snapshots.intelligence ?? null);
+    setReplay(null);
+  }, []);
+
+  const loadCase = useCallback(async (sessionId: string) => {
+    const restored = await api.getSession(sessionId);
+    const restoredEvidence = restored.transfer_id
+      ? await api.evidence(restored.transfer_id).catch((caught: unknown) => {
+          if (caught instanceof ApiError && caught.status === 401) throw caught;
+          return latestEvidence(restored);
+        })
+      : latestEvidence(restored);
+    return { restored, restoredEvidence };
   }, [api]);
 
-  const selectSession = useCallback(async (selected: DemoSession) => {
-    setBusy(true);
-    setError(null);
+  const refreshHistory = useCallback(async () => {
+    const found = await Promise.all(
+      readCurrentCaseIds().map((id) =>
+        api.getSession(id).catch((caught: unknown) => {
+          if (caught instanceof ApiError && caught.status === 404) return null;
+          throw caught;
+        }),
+      ),
+    );
+    setSessions(found.filter((item): item is DemoSession => item !== null && item.transfer_id !== null));
+  }, [api]);
+
+  const checkReadiness = useCallback(async () => {
+    setReadiness({ status: "checking", value: null, message: null });
     try {
-      const restored = await api.getSession(selected.session_id);
-      let restoredEvidence = latestEvidence(restored);
-      if (restored.transfer_id) restoredEvidence = await api.evidence(restored.transfer_id);
-      setSession(restored);
-      setEvidence(restoredEvidence);
-      setAssistant((restored.snapshots.assistant as AssistantResponse | undefined) ?? null);
-      setIntelligence((restored.snapshots.intelligence as IntelligenceResult | undefined) ?? null);
-      setReplayIndex((restoredEvidence?.timeline.length ?? 0) - 1);
-      sessionStorage.setItem(ACTIVE_CASE_KEY, restored.session_id);
-      const position = readCurrentCaseIds().indexOf(restored.session_id) + 1;
-      setNotice(`Opened Case ${position > 0 ? position : "—"}: ${restored.scenario.title}.`);
+      const value = await api.readiness();
+      setReadiness({ status: value.ready ? "ready" : "blocked", value, message: null });
+      return value.ready;
     } catch (caught) {
-      handleFailure(caught);
-    } finally {
-      setBusy(false);
+      if (caught instanceof ApiError && caught.status === 401) handleFailure(caught);
+      setReadiness({ status: "unreachable", value: null, message: friendlyError(caught) });
+      return false;
     }
   }, [api, handleFailure]);
 
+  /** Runs in the background. A mystery case waits until the real cause is revealed. */
+  const loadExplanation = useCallback(async (target: DemoSession) => {
+    if (isSealed(target) || !target.transfer_id) return;
+    try {
+      const result = await api.analyze(target.session_id);
+      if (openCase.current !== target.session_id) return;
+      setAssistant(result.assistant);
+      setIntelligence(result.intelligence);
+      setSession((value) =>
+        value?.session_id === target.session_id
+          ? { ...value, analysis_status: result.session.analysis_status, snapshots: { ...value.snapshots, assistant: result.assistant, intelligence: result.intelligence } }
+          : value,
+      );
+    } catch {
+      // The explanation is optional. The case and its diagnosis do not depend on it.
+    }
+  }, [api]);
+
+  useEffect(() => sessionStorage.setItem(PAGE_KEY, page), [page]);
+
+  // Open the page: scenarios, remembered cases and the current case.
   useEffect(() => {
     if (!token) return;
     let active = true;
+    setLoaded(false);
     (async () => {
       try {
-        const [health, scenarioValues, history] = await Promise.all([api.health(), api.scenarios(), api.sessions()]);
+        const values = await api.scenarios();
         if (!active) return;
-        setBackendReady(health.status === "up");
-        setScenarios(scenarioValues);
-        const visibleIds = readCurrentCaseIds();
-        setCaseIds(visibleIds);
-        const visibleHistory = currentDemoSessions(history, visibleIds);
-        setSessions(visibleHistory);
+        setScenarios(values);
+        await refreshHistory();
         const remembered = sessionStorage.getItem(ACTIVE_CASE_KEY);
-        const selected = visibleHistory.find((item) => item.session_id === remembered);
-        if (selected) await selectSession(selected);
-        if (!selected) {
-          setSession(null);
-          setEvidence(null);
-          setAssistant(null);
-          setIntelligence(null);
-          setReplayIndex(-1);
+        if (remembered) {
+          const { restored, restoredEvidence } = await loadCase(remembered);
+          if (active) showCase(restored, restoredEvidence);
+        }
+      } catch (caught) {
+        if (!active) return;
+        if (caught instanceof ApiError && caught.status === 404) sessionStorage.removeItem(ACTIVE_CASE_KEY);
+        handleFailure(caught);
+      } finally {
+        if (active) setLoaded(true);
+      }
+    })();
+    return () => { active = false; };
+  }, [api, handleFailure, loadCase, refreshHistory, showCase, token]);
+
+  const hasCase = session !== null;
+  useEffect(() => {
+    if (token && loaded && page === "demo" && !hasCase && phase === "idle") void checkReadiness();
+    // Only when the page opens or the case is closed, not on every phase change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token, loaded, page, hasCase, checkReadiness]);
+
+  // After a refresh, follow a payment that is still running on the server.
+  const interruptedId = phase === "idle" && isRunning(session) ? session!.session_id : null;
+  useEffect(() => {
+    if (!interruptedId || !token) return;
+    let active = true;
+    const startedAt = Date.parse(session!.updated_at);
+    setRunStartedAt(startedAt);
+    const timer = window.setInterval(async () => {
+      try {
+        const { restored, restoredEvidence } = await loadCase(interruptedId);
+        if (!active) return;
+        if (!isRunning(restored)) {
+          showCase(restored, restoredEvidence);
+          await refreshHistory();
+          void loadExplanation(restored);
+        } else if (Date.now() - startedAt > INTERRUPTED_MS) {
+          setError("This payment was interrupted and did not finish. Press Start new demo.");
         }
       } catch (caught) {
         if (active) handleFailure(caught);
       }
-    })();
-    return () => { active = false; };
-  }, [api, handleFailure, selectSession, token]);
+    }, 1500);
+    return () => { active = false; window.clearInterval(timer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [interruptedId, token]);
+
+  // Slow replay of the saved events.
+  const journeyLength = useMemo(() => buildJourney(session, evidence).length, [session, evidence]);
+  useEffect(() => {
+    if (replay === null) return;
+    const timer = window.setTimeout(() => setReplay((value) => (value === null || value >= journeyLength ? null : value + 1)), REPLAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [replay, journeyLength]);
 
   async function login(username: string, password: string) {
     setBusy(true);
     setError(null);
     try {
       const response = await api.login(username, password);
-      if (response.role !== "engineer") throw new Error("The command center requires the engineer role.");
+      if (response.role !== "engineer") throw new Error("This page needs the engineer login.");
       sessionStorage.setItem(TOKEN_KEY, response.access_token);
       setToken(response.access_token);
-      setNotice("Engineer authentication verified. This demonstration starts with no selected case.");
+    } catch (caught) {
+      setError(caught instanceof ApiError && caught.status === 401 ? "The username or password is not correct." : friendlyError(caught));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** Read real progress while the payment runs. Never used for a mystery case. */
+  function followProgress(running: DemoSession) {
+    let active = true;
+    (async () => {
+      let transferId: string | null = null;
+      while (active) {
+        try {
+          transferId ??= await api.findTransferId(running.transfer.idempotency_key);
+          if (transferId) {
+            const progress = await api.evidence(transferId);
+            if (active) setEvidence(progress);
+          }
+        } catch {
+          // Progress is only extra information. The payment itself reports real errors.
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, PROGRESS_MS));
+      }
+    })();
+    return () => { active = false; };
+  }
+
+  async function runWorkflow(value: PaymentFormValue) {
+    let created: DemoSession | null = null;
+    let stopFollowing = () => {};
+    setError(null);
+    setNotice(null);
+    sessionStorage.removeItem(ACTIVE_CASE_KEY);
+    showCase(null, null);
+    setPhase("checking");
+    try {
+      if (!(await checkReadiness())) {
+        window.scrollTo({ top: 0, behavior: "smooth" });
+        return;
+      }
+      setPhase("preparing");
+      created = await api.createSession(value);
+      rememberCurrentCase(created.session_id);
+      showCase(created, null);
+      if (value.mode === "MYSTERY" || created.scenario.fault_id) {
+        created = await api.arm(created.session_id);
+        setSession(created);
+      }
+      setRunStartedAt(Date.now());
+      setPhase("running");
+      if (value.mode === "CONTROLLED") stopFollowing = followProgress(created);
+      const executed = await api.execute(created.session_id);
+      stopFollowing();
+      setSession(executed.session);
+      setEvidence(executed.evidence);
+      setReplay(1);
+      setPhase("idle");
+      void loadExplanation(executed.session);
+      await refreshHistory();
+    } catch (caught) {
+      stopFollowing();
+      handleFailure(caught);
+      if (created && !(caught instanceof ApiError && caught.status === 401)) {
+        // Show what the server really saved, not what the page last saw.
+        await loadCase(created.session_id).then(({ restored, restoredEvidence }) => showCase(restored, restoredEvidence)).catch(() => undefined);
+      }
+    } finally {
+      setPhase("idle");
+    }
+  }
+
+  async function startNew() {
+    setConfirming(false);
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.startNew(session?.session_id ?? null);
+      sessionStorage.removeItem(ACTIVE_CASE_KEY);
+      showCase(null, null);
+      setPage("demo");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      await refreshHistory();
+      if (!hasCase) await checkReadiness();
     } catch (caught) {
       handleFailure(caught);
     } finally {
@@ -176,51 +315,23 @@ export default function App() {
     }
   }
 
-  async function replay(timelineLength: number, startAt = 0) {
-    setPhase("replaying");
-    for (let index = startAt; index < timelineLength; index += 1) {
-      setReplayIndex(index);
-      await wait(REPLAY_MS);
+  const refreshCase = useCallback(async () => {
+    if (!openCase.current) return;
+    try {
+      const { restored, restoredEvidence } = await loadCase(openCase.current);
+      if (openCase.current === restored.session_id) showCase(restored, restoredEvidence);
+    } catch (caught) {
+      handleFailure(caught);
     }
-  }
+  }, [handleFailure, loadCase, showCase]);
 
-  async function runWorkflow(value: PaymentFormValue) {
+  async function selectSession(selected: DemoSession) {
     setBusy(true);
     setError(null);
-    setNotice(null);
-    setSession(null);
-    setEvidence(null);
-    setAssistant(null);
-    setIntelligence(null);
-    setReplayIndex(-1);
-    setPage("demo");
     try {
-      setPhase("preparing");
-      let current = await api.createSession(value);
-      setSession(current);
-      if (current.scenario.fault_id) {
-        setPhase("arming");
-        current = await api.arm(current.session_id);
-        setSession(current);
-      }
-      setPhase("executing");
-      const executed = await api.execute(current.session_id);
-      setSession(executed.session);
-      setEvidence(executed.evidence);
-      await replay(executed.evidence.timeline.length);
-      setPhase("analyzing");
-      const analyzed = await api.analyze(current.session_id);
-      setSession(analyzed.session);
-      setEvidence(analyzed.evidence);
-      setAssistant(analyzed.assistant);
-      setIntelligence(analyzed.intelligence);
-      setReplayIndex(analyzed.evidence.timeline.length - 1);
-      setPhase("complete");
-      const visibleIds = rememberCurrentCase(analyzed.session.session_id);
-      setCaseIds(visibleIds);
-      await refreshHistory(visibleIds);
-      const caseNumber = visibleIds.indexOf(analyzed.session.session_id) + 1;
-      setNotice(analyzed.session.state === "AWAITING_REVIEW" ? `Case ${caseNumber} saved: the failure is preserved and waiting for engineer review.` : `Case ${caseNumber} saved: the transfer and its financial evidence completed successfully.`);
+      const { restored, restoredEvidence } = await loadCase(selected.session_id);
+      showCase(restored, restoredEvidence);
+      sessionStorage.setItem(ACTIVE_CASE_KEY, restored.session_id);
     } catch (caught) {
       handleFailure(caught);
     } finally {
@@ -233,10 +344,8 @@ export default function App() {
     setBusy(true);
     setError(null);
     try {
-      const approved = await api.approve(session.session_id, approvalNote);
-      setSession(approved);
+      setSession(await api.approve(session.session_id, approvalNote));
       await refreshHistory();
-      setNotice("Engineer approval persisted. Recovery has not run yet.");
     } catch (caught) {
       handleFailure(caught);
     } finally {
@@ -245,29 +354,15 @@ export default function App() {
   }
 
   async function recover() {
-    if (!session || !evidence) return;
+    if (!session) return;
     setBusy(true);
     setError(null);
-    setNotice(null);
     try {
-      setPage("demo");
-      setPhase("recovering");
-      const previousCount = evidence.timeline.length;
       const recovered = await api.recover(session.session_id);
       setSession(recovered.session);
       setEvidence(recovered.evidence);
-      await replay(recovered.evidence.timeline.length, previousCount);
-      setPhase("analyzing");
-      const analyzed = await api.analyze(session.session_id);
-      setSession(analyzed.session);
-      setEvidence(analyzed.evidence);
-      setAssistant(analyzed.assistant);
-      setIntelligence(analyzed.intelligence);
-      setReplayIndex(analyzed.evidence.timeline.length - 1);
-      setPhase("complete");
+      void loadExplanation(recovered.session);
       await refreshHistory();
-      setNotice("Recovery verified: the same transfer completed with one funds movement and a balanced record.");
-      setPage("investigation");
     } catch (caught) {
       handleFailure(caught);
     } finally {
@@ -279,42 +374,79 @@ export default function App() {
     if (!session?.transfer_id) return;
     try {
       const payload = await api.exportEvidence(session.transfer_id);
-      const blob = new Blob([`${JSON.stringify(payload, null, 2)}\n`], { type: "application/json" });
-      const url = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(new Blob([`${JSON.stringify(payload, null, 2)}\n`], { type: "application/json" }));
       const link = document.createElement("a");
       link.href = url;
       link.download = `faultweave-evidence-${session.transfer_id}.json`;
       link.click();
       URL.revokeObjectURL(url);
-      setNotice("The backend evidence export was downloaded with its integrity hash.");
+      setNotice("The case file was downloaded.");
     } catch (caught) {
       handleFailure(caught);
     }
   }
 
   function navigate(target: PageName) {
-    if (CASE_PAGES.includes(target) && sessions.length === 0) {
-      setNotice("Run the first workflow before opening Investigation, Evidence or Intelligence.");
-      setPage("demo");
-      return;
-    }
-    setPage(target);
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    setPage(CASE_PAGES.includes(target) && sessions.length === 0 ? "demo" : target);
+    window.scrollTo({ top: 0 });
   }
 
   function logout() {
     sessionStorage.removeItem(TOKEN_KEY);
     clearCurrentDemo();
-    setCaseIds([]);
     setSessions([]);
-    setSession(null);
-    setEvidence(null);
-    setAssistant(null);
-    setIntelligence(null);
+    showCase(null, null);
+    setError(null);
+    setNotice(null);
+    setPage("overview");
     setToken(null);
   }
 
   if (!token) return <LoginPage onLogin={login} error={error} busy={busy} />;
 
-  return <div className="app-shell"><Sidebar page={page} onNavigate={navigate} onLogout={logout} caseCount={sessions.length} /><main className="app-main"><header className="topbar"><div><span className="topbar-kicker">FaultWeave / Phase 18</span><strong>{page === "demo" ? "Live demonstration" : page === "investigation" ? "Case investigation" : page === "evidence" ? "Case evidence" : page === "intelligence" ? "Layered intelligence" : page === "evaluation" ? "Research evaluation" : "System overview"}</strong></div><div className="topbar-status"><span className={backendReady ? "backend-dot ready" : "backend-dot"} />{backendReady ? "Backend ready" : "Backend unavailable"}<Badge tone={sessions.length > 0 ? "info" : "neutral"}>{sessions.length > 0 ? `${sessions.length} ${sessions.length === 1 ? "CASE" : "CASES"} THIS DEMO` : "NO CASE RUN YET"}</Badge>{session && <Badge tone={session.state === "AWAITING_REVIEW" ? "warning" : "success"}>{stateLabel(session.state)}</Badge>}</div></header>{error && <div className="global-message error"><AlertTriangle size={18} /><span>{error}</span><button onClick={() => setError(null)}>Dismiss</button></div>}{notice && <div className="global-message success"><CheckCircle2 size={18} /><span>{notice}</span><button onClick={() => setNotice(null)}>Dismiss</button></div>}<div className="page-container">{page === "overview" && <OverviewPage onNavigate={navigate} caseCount={sessions.length} />}{page === "demo" && <DemoPage scenarios={scenarios} session={session} evidence={evidence} replayIndex={replayIndex} phase={phase} busy={busy} onRun={runWorkflow} onNavigate={navigate} />}{page === "investigation" && <InvestigationPage session={session} evidence={evidence} assistant={assistant} intelligence={intelligence} approvalNote={approvalNote} onApprovalNote={setApprovalNote} onApprove={approve} onRecover={recover} onOpenDemo={() => navigate("demo")} busy={busy} />}{page === "evidence" && <EvidencePage sessions={sessions} selected={session} evidence={evidence} onSelect={selectSession} onExport={exportEvidence} onOpenDemo={() => navigate("demo")} />}{page === "intelligence" && <IntelligencePage intelligence={intelligence} assistant={assistant} evidence={evidence} />}{page === "evaluation" && <EvaluationPage />}</div></main></div>;
+  const working = phase !== "idle" || interruptedId !== null;
+  const deadline = faultDeadline(session);
+  const askToStartNew = () => (isUnfinished(session) ? setConfirming(true) : void startNew());
+
+  return (
+    <div className="app-shell">
+      <Sidebar page={page} onNavigate={navigate} onLogout={logout} caseCount={sessions.length} />
+      <main className="app-main">
+        <header className="topbar">
+          <strong>{PAGE_TITLES[page]}</strong>
+          <div className="topbar-status">
+            {deadline !== null && <FaultTimer key={deadline} deadline={deadline} onEnd={refreshCase} />}
+            <ServicesBadge paused={working} />
+            <button className="button secondary compact" data-testid="start-new" onClick={askToStartNew} disabled={working || busy}><RotateCcw size={14} />Start new demo</button>
+          </div>
+        </header>
+        {confirming && (
+          <div className="global-message confirm" role="alertdialog" aria-label="Start a new demo">
+            <AlertTriangle size={18} /><span>The current case is not finished. It will be closed without recovery.</span>
+            <button className="button primary compact" onClick={startNew} autoFocus>Close it and start again</button>
+            <button className="button secondary compact" onClick={() => setConfirming(false)}>Keep this case</button>
+          </div>
+        )}
+        {error && <div className="global-message error" role="alert"><AlertTriangle size={18} /><span>{error}</span>{error === NO_GATEWAY && <button onClick={() => window.location.reload()}>Reload</button>}<button onClick={() => setError(null)}>Close</button></div>}
+        {notice && <div className="global-message success" role="status"><CheckCircle2 size={18} /><span>{notice}</span><button onClick={() => setNotice(null)}>Close</button></div>}
+        <div className="page-container">
+          <ErrorBoundary key={page}>
+            {page === "overview" && <OverviewPage onNavigate={navigate} caseCount={sessions.length} />}
+            {page === "demo" && (
+              <DemoPage
+                scenarios={loaded ? scenarios : []} session={session} evidence={evidence}
+                phase={interruptedId ? "running" : phase} runStartedAt={runStartedAt} replay={replay} readiness={readiness}
+                onRun={runWorkflow} onReplay={setReplay} onCheck={checkReadiness} onStartNew={askToStartNew}
+                onInvestigate={() => navigate("investigation")}
+              />
+            )}
+            {page === "investigation" && <InvestigationPage session={session} evidence={evidence} assistant={assistant} intelligence={intelligence} approvalNote={approvalNote} onApprovalNote={setApprovalNote} onApprove={approve} onRecover={recover} onOpenDemo={() => navigate("demo")} busy={busy} />}
+            {page === "evidence" && <EvidencePage sessions={sessions} selected={session} evidence={evidence} onSelect={selectSession} onExport={exportEvidence} onOpenDemo={() => navigate("demo")} />}
+            {page === "intelligence" && <IntelligencePage intelligence={intelligence} assistant={assistant} evidence={evidence} />}
+            {page === "evaluation" && <EvaluationPage />}
+          </ErrorBoundary>
+        </div>
+      </main>
+    </div>
+  );
 }
