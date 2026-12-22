@@ -17,10 +17,18 @@ from uuid import uuid4
 from faultweave_common.logging import reset_correlation_context, set_correlation_context
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-DEMO_CONTRACT_VERSION = "19.0"
+DEMO_CONTRACT_VERSION = "19.1"
 DEMO_ROOT = Path(os.getenv("FAULTWEAVE_DEMO_ROOT", "/faultweave-demo"))
 FAULT_CONTROL_PATH = Path(os.getenv("FAULT_CONTROL_PATH", "/faultweave-control/active_fault.json"))
 BLIND_CHALLENGE_VERSION = "phase19a-v1"
+MODEL_READY_SELECTOR_VERSION = "phase19b4-research-v1"
+MODEL_READY_BLIND_SCENARIO_IDS = (
+    "normal-transfer",
+    "payment-service-unavailable",
+    "ledger-service-unavailable",
+    "ledger-response-timeout",
+    "account-error-response",
+)
 BLIND_SCENARIO_IDS = (
     "normal-transfer",
     "payment-service-unavailable",
@@ -217,37 +225,73 @@ class DemoSessionStore:
             return self.save(session)
 
 
+def _selector_pool(selector_version: str) -> tuple[str, ...]:
+    if selector_version == BLIND_CHALLENGE_VERSION:
+        return BLIND_SCENARIO_IDS
+    if selector_version == MODEL_READY_SELECTOR_VERSION:
+        return MODEL_READY_BLIND_SCENARIO_IDS
+    raise ValueError("unknown blind selector version")
+
+
+def _blind_scenario_id_for_version(secret_nonce: str, selector_version: str) -> str:
+    pool = _selector_pool(selector_version)
+    digest = hashlib.sha256(f"{selector_version}:{secret_nonce}".encode()).digest()
+    return pool[int.from_bytes(digest[:8], "big") % len(pool)]
+
+
 def _blind_scenario_id(secret_nonce: str) -> str:
-    digest = hashlib.sha256(f"{BLIND_CHALLENGE_VERSION}:{secret_nonce}".encode()).digest()
-    return BLIND_SCENARIO_IDS[int.from_bytes(digest[:8], "big") % len(BLIND_SCENARIO_IDS)]
+    """Original Phase 19A selector remains byte-for-byte compatible."""
+    return _blind_scenario_id_for_version(secret_nonce, BLIND_CHALLENGE_VERSION)
 
 
-def _blind_commitment(secret_nonce: str, scenario_id: str) -> str:
+def _blind_commitment(
+    secret_nonce: str, scenario_id: str, *, selector_version: str = BLIND_CHALLENGE_VERSION
+) -> str:
     return hashlib.sha256(
-        f"{BLIND_CHALLENGE_VERSION}:{secret_nonce}:{scenario_id}".encode()
+        f"{selector_version}:{secret_nonce}:{scenario_id}".encode()
     ).hexdigest()
 
 
 def verify_blind_commitment(challenge: dict[str, Any], scenario_id: str) -> bool:
     nonce = challenge.get("secret_nonce") or challenge.get("revealed_nonce")
-    if not isinstance(nonce, str):
+    if not isinstance(nonce, str) or not nonce:
+        return False
+    selector_version = str(challenge.get("selector_version") or BLIND_CHALLENGE_VERSION)
+    try:
+        selected = _blind_scenario_id_for_version(nonce, selector_version)
+    except ValueError:
+        return False
+    if not secrets.compare_digest(selected, scenario_id):
         return False
     return secrets.compare_digest(
         str(challenge.get("commitment_sha256") or ""),
-        _blind_commitment(nonce, scenario_id),
+        _blind_commitment(nonce, scenario_id, selector_version=selector_version),
     )
 
 
 def new_session(payload: DemoSessionCreate, created_by: str) -> dict[str, Any]:
     challenge: dict[str, Any] | None = None
     if payload.mode == "BLIND_RANDOM":
+        selector_version = (
+            MODEL_READY_SELECTOR_VERSION
+            if os.getenv("FAULTWEAVE_MODEL_READY_BLIND_POOL", "0") == "1"
+            else BLIND_CHALLENGE_VERSION
+        )
+        if selector_version == MODEL_READY_SELECTOR_VERSION:
+            # Check that a changed scenario catalog cannot silently make the pool invalid.
+            from .phase19b3_observability import _unobservable
+            expected = {item for item in BLIND_SCENARIO_IDS if not _unobservable(item)}
+            if set(MODEL_READY_BLIND_SCENARIO_IDS) != expected:
+                raise ValueError("model-ready blind pool no longer matches research-path coverage")
         secret_nonce = secrets.token_hex(32)
-        scenario_id = _blind_scenario_id(secret_nonce)
+        scenario_id = _blind_scenario_id_for_version(secret_nonce, selector_version)
         scenario = DEMO_SCENARIOS[scenario_id]
         challenge = {
-            "selector_version": BLIND_CHALLENGE_VERSION,
-            "pool_size": len(BLIND_SCENARIO_IDS),
-            "commitment_sha256": _blind_commitment(secret_nonce, scenario_id),
+            "selector_version": selector_version,
+            "pool_size": len(_selector_pool(selector_version)),
+            "commitment_sha256": _blind_commitment(
+                secret_nonce, scenario_id, selector_version=selector_version
+            ),
             "secret_nonce": secret_nonce,
             "revealed_at": None,
         }
