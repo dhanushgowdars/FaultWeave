@@ -30,19 +30,20 @@ def test_nothing_reveals_the_fault_before_the_reveal(tmp_path, monkeypatch, scen
             session_id = await demo.start(mode="MYSTERY")
             assert (await demo.step(session_id, "reveal")).status_code == 409
             result = (await demo.step(session_id, "execute")).json()
-            transfer = f"/api/v1/transfers/{result['session']['transfer_id']}"
+            transfer_id = result["session"]["transfer_id"]
+            transfer = f"/api/v1/transfers/{transfer_id}"
             await demo.call("GET", "/api/v1/demo/readiness")
             await demo.call("GET", "/api/v1/demo/sessions")
             await demo.call("GET", f"/api/v1/demo/sessions/{session_id}")
-            await demo.call("GET", transfer)
-            await demo.call("GET", f"{transfer}/evidence")
+            if transfer_id:
+                await demo.call("GET", transfer)
+                await demo.call("GET", f"{transfer}/evidence")
+                exported = await demo.call("GET", f"{transfer}/evidence/export")
+                assert exported.status_code == 409
+                skip = await demo.call("POST", f"{transfer}/resume", json={"note": "Skip the fix"})
+                assert skip.status_code == 409
             await demo.call("GET", "/api/v1/transfers")
             await demo.call("GET", "/api/v1/engineer/review-queue")
-            exported = await demo.call("GET", f"{transfer}/evidence/export")
-            assert exported.status_code == 409
-            assert (
-                await demo.call("POST", f"{transfer}/resume", json={"note": "Try to skip the fix"})
-            ).status_code == 409
             assert (await demo.step(session_id, "apply-fix")).status_code == 200
             assert (await demo.step(session_id, "health-check")).status_code == 200
 
@@ -59,7 +60,8 @@ def test_nothing_reveals_the_fault_before_the_reveal(tmp_path, monkeypatch, scen
             assert comparison["result"] == "CORRECT", comparison
             assert comparison["real"]["scenario_id"] == scenario_id
             assert comparison["commitment_verified"] is True
-            assert (await demo.call("GET", f"{transfer}/evidence/export")).status_code == 200
+            if transfer_id:
+                assert (await demo.call("GET", f"{transfer}/evidence/export")).status_code == 200
 
     asyncio.run(scenario())
 
@@ -88,7 +90,7 @@ def test_wrong_and_unknown_answers_are_shown(monkeypatch):
     assert d.build_mystery_comparison(unknown)["result"] == "UNKNOWN"
 
 
-def test_commitment_cannot_be_guessed_by_trying_all_nine_faults():
+def test_commitment_cannot_be_guessed_by_trying_every_fault():
     session = d.new_session(d.DemoSessionCreate(mode="MYSTERY"), "engineer")
     challenge = d.public_session(session)["challenge"]
     assert "secret_nonce" not in challenge
@@ -102,11 +104,25 @@ def test_commitment_cannot_be_guessed_by_trying_all_nine_faults():
     assert challenge["commitment_sha256"] not in guesses
 
 
-def test_mystery_reaches_all_nine_faults_and_rejects_a_chosen_one():
+def test_mystery_reaches_all_26_faults_and_rejects_a_chosen_one():
     seen = {
         d.new_session(d.DemoSessionCreate(mode="MYSTERY"), "x")["scenario"]["scenario_id"]
-        for _ in range(400)
+        for _ in range(1500)
     }
-    assert seen == set(FAULT_SCENARIOS) and len(seen) == 9
+    assert seen == set(FAULT_SCENARIOS) and len(seen) == 26
     with pytest.raises(ValueError, match="selects the fault on the server"):
         d.DemoSessionCreate(mode="MYSTERY", scenario_id="ledger-database-lock")
+
+
+def test_mystery_cases_from_the_first_version_can_still_be_verified():
+    nonce = "a" * 64
+    scenario_id = d._blind_scenario_id_for_version(nonce, d.MYSTERY_V1_VERSION)
+    challenge = {
+        "selector_version": d.MYSTERY_V1_VERSION,
+        "secret_nonce": nonce,
+        "commitment_sha256": d._blind_commitment(
+            nonce, scenario_id, selector_version=d.MYSTERY_V1_VERSION
+        ),
+    }
+    assert scenario_id in d.MYSTERY_V1_SCENARIO_IDS and len(d.MYSTERY_V1_SCENARIO_IDS) == 9
+    assert d.verify_blind_commitment(challenge, scenario_id)

@@ -18,7 +18,7 @@ from uuid import uuid4
 from faultweave_common.logging import reset_correlation_context, set_correlation_context
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-DEMO_CONTRACT_VERSION = "20.0"
+DEMO_CONTRACT_VERSION = "21.0"
 DEMO_ROOT = Path(os.getenv("FAULTWEAVE_DEMO_ROOT", "/faultweave-demo"))
 FAULT_CONTROL_PATH = Path(os.getenv("FAULT_CONTROL_PATH", "/faultweave-control/active_fault.json"))
 BLIND_CHALLENGE_VERSION = "phase19a-v1"
@@ -39,8 +39,10 @@ BLIND_SCENARIO_IDS = (
     "account-error-response",
 )
 
-MYSTERY_VERSION = "mystery-v1"
-MYSTERY_SCENARIO_IDS = (
+MYSTERY_VERSION = "mystery-v2"
+# Kept so that mystery cases saved by the first version can still be verified.
+MYSTERY_V1_VERSION = "mystery-v1"
+MYSTERY_V1_SCENARIO_IDS = (
     "payment-service-unavailable",
     "ledger-service-unavailable",
     "account-response-timeout",
@@ -78,6 +80,75 @@ class DemoScenario(BaseModel):
 
 def _scenario(**values: Any) -> DemoScenario:
     return DemoScenario(**values)
+
+
+# Every service offers the same five failures. Ledger also offers a database lock.
+# Other services get no lock: a stuck request there can still move money after
+# the fix, before anyone approved it.
+_CALLER = {
+    "authentication": "gateway",
+    "transaction": "gateway",
+    "payment": "transaction",
+    "account": "payment",
+}
+_STEP = {
+    "authentication": "customer_login",
+    "transaction": "transfer_request",
+    "payment": "payment_execution",
+    "account": "account_commit",
+}
+_FAILURES = {
+    "service-unavailable": (
+        "SERVICE_UNAVAILABLE", "high", "{name} service unavailable",
+        "{name} refuses every request.",
+    ),
+    "response-timeout": (
+        "DOWNSTREAM_TIMEOUT", "medium", "{name} does not reply",
+        "{caller} asks and gets no answer.",
+    ),
+    "error-response": (
+        "DOWNSTREAM_ERROR_BURST", "high", "{name} internal error", "{name} answers with an error.",
+    ),
+    "slow-database": (
+        "DATABASE_HIGH_LATENCY", "high", "{name} database is slow",
+        "The payment completes, but {name} takes too long.",
+    ),
+    "no-free-connections": (
+        "CONNECTION_POOL_EXHAUSTION", "high", "{name} connection pool is full",
+        "{name} cannot get a database connection.",
+    ),
+}
+_ORIGINAL_IDS = frozenset(
+    {"payment-service-unavailable", "account-response-timeout", "account-error-response"}
+)
+
+
+def _added_scenarios() -> dict[str, DemoScenario]:
+    result = {}
+    for service, caller in _CALLER.items():
+        names = {
+            "name": service.capitalize(),
+            "caller": "API Gateway" if caller == "gateway" else caller.capitalize(),
+        }
+        for suffix, (fault_id, intensity, title, summary) in _FAILURES.items():
+            scenario_id = f"{service}-{suffix}"
+            if scenario_id in _ORIGINAL_IDS:
+                continue
+            slow = fault_id == "DATABASE_HIGH_LATENCY"
+            early = caller == "gateway"
+            result[scenario_id] = _scenario(
+                scenario_id=scenario_id,
+                title=title.format(**names),
+                summary=summary.format(**names),
+                fault_id=fault_id,
+                target=f"{caller}->{service}" if fault_id == "DOWNSTREAM_TIMEOUT" else service,
+                intensity=intensity,
+                expected_step=None if slow else _STEP[service],
+                expected_funds_status=(
+                    "COMMITTED" if slow else "NOT_ATTEMPTED" if early else "UNKNOWN"
+                ),
+            )
+    return result
 
 
 DEMO_SCENARIOS = MappingProxyType(
@@ -181,8 +252,10 @@ DEMO_SCENARIOS = MappingProxyType(
             expected_step="ledger_posting",
             expected_funds_status="COMMITTED",
         ),
+        **_added_scenarios(),
     }
 )
+MYSTERY_SCENARIO_IDS = tuple(key for key, item in DEMO_SCENARIOS.items() if item.fault_id)
 
 # Used only after a reveal, to mark the diagnosis right or wrong.
 _TRUE_CAUSE = MappingProxyType(
@@ -309,6 +382,8 @@ def _selector_pool(selector_version: str) -> tuple[str, ...]:
         return MODEL_READY_BLIND_SCENARIO_IDS
     if selector_version == MYSTERY_VERSION:
         return MYSTERY_SCENARIO_IDS
+    if selector_version == MYSTERY_V1_VERSION:
+        return MYSTERY_V1_SCENARIO_IDS
     raise ValueError("unknown blind selector version")
 
 
@@ -606,8 +681,8 @@ def public_session(session: dict[str, Any]) -> dict[str, Any]:
                 "scenario_id": "SEALED_MYSTERY_FAULT" if mystery else "SEALED_RANDOM_CHALLENGE",
                 "title": "Mystery fault" if mystery else "Blind random challenge",
                 "summary": (
-                    "The server picked one of 9 faults and locked its choice. It stays hidden "
-                    "until the diagnosis is saved."
+                    f"The server picked one of {challenge.get('pool_size', 9)} faults and "
+                    "locked its choice. It stays hidden until the diagnosis is saved."
                     if mystery
                     else "The backend committed one verified scenario. Its identity remains sealed "
                     "until evidence analysis is complete."

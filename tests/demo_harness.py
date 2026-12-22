@@ -28,23 +28,31 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from services.account.app import main as account
+from services.auth.app import main as auth
 from services.ledger.app import models as ledger_models
 from services.ledger.app import transfer_api as ledger_api
+from services.payment.app import transfer_api as payment_api
+from services.transaction.app import models as transaction_models
+from services.transaction.app import transfer_api as transaction_api
 from tests.test_transfer_integration import system
 
 LEDGER_TIMEOUT_SECONDS = 2.5
 SERVICES = ("gateway", "authentication", "auth", "transaction", "payment", "account", "ledger")
 FAULT_SCENARIOS = demo_orchestration.MYSTERY_SCENARIO_IDS
+CAUSES = {
+    "service-unavailable": "SERVICE_DOWN",
+    "response-timeout": "NO_REPLY",
+    "error-response": "INTERNAL_ERROR",
+    "slow-database": "SLOW_DATABASE",
+    "no-free-connections": "NO_FREE_CONNECTIONS",
+    "database-lock": "DATABASE_LOCK",
+}
+# Scenario name -> (cause, service) that the evidence must lead to.
 TRUE_CAUSE = {
-    "payment-service-unavailable": ("SERVICE_DOWN", "payment"),
-    "ledger-service-unavailable": ("SERVICE_DOWN", "ledger"),
-    "account-response-timeout": ("NO_REPLY", "account"),
-    "ledger-response-timeout": ("NO_REPLY", "ledger"),
-    "account-error-response": ("INTERNAL_ERROR", "account"),
-    "ledger-error-response": ("INTERNAL_ERROR", "ledger"),
-    "ledger-slow-database": ("SLOW_DATABASE", "ledger"),
-    "ledger-database-lock": ("DATABASE_LOCK", "ledger"),
-    "ledger-no-free-connections": ("NO_FREE_CONNECTIONS", "ledger"),
+    f"{service}-{failure}": (cause, service)
+    for service in ("authentication", "transaction", "payment", "account", "ledger")
+    for failure, cause in CAUSES.items()
+    if failure != "database-lock" or service == "ledger"
 }
 
 
@@ -84,17 +92,40 @@ class _TimeoutNetwork(httpx.AsyncBaseTransport):
 
 
 class _Database:
-    def __init__(self, factories: dict[str, Any], ledger_engine: Any) -> None:
-        self.factories, self.ledger_engine = factories, ledger_engine
+    """The same facts as the PostgreSQL checks, read through separate connections."""
+
+    def __init__(self, factories: dict[str, Any], engines: dict[str, Any]) -> None:
+        self.factories, self.engines = factories, engines
         self.waiting = 0
 
     async def service_activity(self, service: str) -> dict[str, int]:
-        ledger = service == "ledger"
+        waiting = self.waiting if service == "ledger" else 0
         return {
-            "open_connections": self.ledger_engine.pool.checkedout() if ledger else 1,
-            "in_progress": self.waiting if ledger else 0,
-            "waiting_for_lock": self.waiting if ledger else 0,
+            "open_connections": self.engines[service].pool.checkedout(),
+            "in_progress": waiting,
+            "waiting_for_lock": waiting,
         }
+
+    async def account_balances(self, numbers: list[str]) -> dict[str, dict[str, Any]]:
+        async with self.factories["account"]() as session:
+            rows = await session.scalars(
+                select(account.Account).where(account.Account.account_number.in_(numbers))
+            )
+            return {
+                row.account_number: {
+                    "account_number": row.account_number,
+                    "balance_minor": row.balance_minor,
+                    "currency": row.currency,
+                }
+                for row in rows
+            }
+
+    async def saved_case(self, idempotency_key: str) -> dict[str, str]:
+        model = transaction_models.TransferWorkflow
+        async with self.factories["transaction"]() as session:
+            query = select(model).where(model.idempotency_key == idempotency_key)
+            row = await session.scalar(query)
+            return {"id": row.id, "state": row.state} if row else {}
 
     async def payment_records(self, idempotency_key: str) -> dict[str, int]:
         async with self.factories["account"]() as session:
@@ -144,8 +175,9 @@ class Demo:
 
     async def test_payment(self, run_id: str) -> dict[str, Any]:
         """Send the health check's own test payment, whatever the session's state is."""
-        token = await demo_api._demo_customer_authorization()
-        return await demo_health_check.send_test_payment(demo_api._service, token, run_id)
+        return await demo_health_check.send_test_payment(
+            demo_api._service, demo_api._demo_customer_authorization, run_id
+        )
 
     @property
     def log_text(self) -> str:
@@ -188,34 +220,55 @@ async def demo_system(tmp_path, monkeypatch):
     monkeypatch.setenv("DEMO_PASSWORD", "test-pass")
 
     async with system(tmp_path, monkeypatch) as (client, network, factories, _subject):
-        ledger_engine = create_async_engine(
-            factories["ledger"].kw["bind"].url,
-            pool_size=5,
-            max_overflow=10,
-            pool_timeout=0.3,
-            execution_options={"schema_translate_map": {"ledger": None}},
-        )
-        ledger_factory = async_sessionmaker(ledger_engine, expire_on_commit=False)
-        database = _Database(factories, ledger_engine)
+        engines, pooled = {}, {}
+        for service, name in (
+            ("authentication", "auth"),
+            *((item, item) for item in ("transaction", "payment", "account", "ledger")),
+        ):
+            bind = factories[name].kw["bind"]
+            engines[service] = create_async_engine(
+                bind.url,
+                pool_size=5,
+                max_overflow=10,
+                pool_timeout=0.3,
+                execution_options=dict(bind.get_execution_options()),
+            )
+            pooled[service] = async_sessionmaker(engines[service], expire_on_commit=False)
+        database = _Database(factories, engines)
 
-        async def ledger_session():
-            # Same order as services/ledger/app/main.py.
-            await fault_injection.apply_connection_pool_exhaustion(ledger_engine, "ledger")
-            await fault_injection.apply_database_latency("ledger")
-            async with ledger_factory() as session:
-                fault = fault_injection.active_fault()
-                if fault and fault["fault_id"] == "DATABASE_LOCK_CONTENTION":
-                    database.waiting += 1
-                    try:
-                        await fault_injection._wait_for_fault_lease_end(fault)
-                    finally:
-                        database.waiting -= 1
-                yield session
+        def faulty_session(service: str) -> Any:
+            async def get_session():
+                # Same order as get_session in services/*/app/main.py.
+                await fault_injection.apply_connection_pool_exhaustion(engines[service], service)
+                await fault_injection.apply_database_latency(service)
+                async with pooled[service]() as session:
+                    fault = fault_injection.active_fault()
+                    if (
+                        service == "ledger"
+                        and fault
+                        and fault["fault_id"] == "DATABASE_LOCK_CONTENTION"
+                    ):
+                        database.waiting += 1
+                        try:
+                            await fault_injection._wait_for_fault_lease_end(fault)
+                        finally:
+                            database.waiting -= 1
+                    yield session
 
-        ledger_app = FastAPI()
-        ledger_app.add_middleware(CorrelationMiddleware, service="ledger")
-        ledger_app.include_router(ledger_api.build_router(ledger_factory, ledger_session))
-        network.apps["ledger-service"] = ledger_app
+            return get_session
+
+        for service, api in (
+            ("transaction", transaction_api),
+            ("payment", payment_api),
+            ("ledger", ledger_api),
+        ):
+            service_app = FastAPI()
+            service_app.add_middleware(CorrelationMiddleware, service=service)
+            service_app.include_router(api.build_router(pooled[service], faulty_session(service)))
+            network.apps[f"{service}-service"] = service_app
+        monkeypatch.setattr(account, "session_factory", pooled["account"])
+        account.app.dependency_overrides[account.get_session] = faulty_session("account")
+        auth.app.dependency_overrides[auth.get_session] = faulty_session("authentication")
         timeouts = _TimeoutNetwork(network)
         monkeypatch.setattr("faultweave_common.transfer_http.transport", timeouts)
 
@@ -255,4 +308,5 @@ async def demo_system(tmp_path, monkeypatch):
                 logging.getLogger(f"faultweave.{name}").removeHandler(bridge)
             for dependency in overrides:
                 gateway_app.dependency_overrides.pop(dependency, None)
-            await ledger_engine.dispose()
+            for engine in engines.values():
+                await engine.dispose()

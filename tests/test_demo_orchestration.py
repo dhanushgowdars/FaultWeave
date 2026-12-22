@@ -17,7 +17,8 @@ from app.demo_orchestration import (
 
 
 def test_catalog_has_normal_primary_and_secondary_cases() -> None:
-    assert tuple(DEMO_SCENARIOS) == (
+    assert len(DEMO_SCENARIOS) == 27
+    assert tuple(DEMO_SCENARIOS)[:10] == (
         "normal-transfer",
         "payment-service-unavailable",
         "ledger-service-unavailable",

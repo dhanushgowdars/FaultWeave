@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Awaitable
 from datetime import UTC, datetime
 from functools import lru_cache
 from time import monotonic
@@ -47,7 +48,7 @@ from .demo_workload import (
 from .incident_assistant import GroundedIncidentAssistant, get_incident_assistant
 from .intelligence_artifacts import get_frozen_artifacts
 from .intelligence_live import LiveTelemetryBuffer, get_live_telemetry_buffer
-from .root_cause import SLOW_MS, diagnose
+from .root_cause import diagnose
 from .transfer_intelligence import build_transfer_intelligence
 
 router = APIRouter(prefix="/api/v1/demo", tags=["demo-orchestration"])
@@ -83,6 +84,22 @@ def _engineer(identity: dict = Depends(authenticated_identity)) -> dict:
     return identity
 
 
+class ServiceFailure(HTTPException):
+    """A failed call that keeps what the gateway observed. Never any message text."""
+
+    def __init__(
+        self, status_code: int, detail: str, *, error_type: str, http_status: int | None = None
+    ) -> None:
+        super().__init__(status_code=status_code, detail=detail)
+        self.error_type = error_type
+        self.http_status = http_status
+
+    @property
+    def is_outage(self) -> bool:
+        """No answer or a server error. A rejected request is not an outage."""
+        return self.http_status is None or self.http_status >= 500
+
+
 async def _service(
     target: str,
     path: str,
@@ -101,13 +118,15 @@ async def _service(
             )
         except ValueError:
             detail = "Downstream operation returned invalid evidence"
-        raise HTTPException(
-            status_code=exc.response.status_code if exc.response.status_code < 500 else 502,
-            detail=detail,
+        raise ServiceFailure(
+            exc.response.status_code if exc.response.status_code < 500 else 502,
+            detail,
+            error_type=type(exc).__name__,
+            http_status=exc.response.status_code,
         ) from exc
     except httpx.RequestError as exc:
-        raise HTTPException(
-            status_code=503, detail="Required backend service is unavailable"
+        raise ServiceFailure(
+            503, "Required backend service is unavailable", error_type=type(exc).__name__
         ) from exc
 
 
@@ -178,38 +197,74 @@ async def _bridge_status(buffer: LiveTelemetryBuffer) -> dict[str, Any]:
         await asyncio.sleep(0.2)
 
 
-async def _balances(session: dict[str, Any], authorization: str) -> dict[str, Any]:
-    transfer = session["transfer"]
-    result = {}
-    with demo_correlation(session["session_id"], "balances", fault_scope=False):
-        for side in ("source", "destination"):
-            result[side] = await _service(
-                "account",
-                "/internal/v1/accounts/lookup",
-                authorization,
-                {"account_number": transfer[f"{side}_account_number"]},
-            )
-    return result
+async def _balances(transfer: dict[str, Any], database: DemoDatabase) -> dict[str, Any] | None:
+    """Both balances, read from the database so a broken Account cannot hide them."""
+    numbers = {side: transfer[f"{side}_account_number"] for side in ("source", "destination")}
+    found = await database.account_balances(list(numbers.values()))
+    if found is None or any(number not in found for number in numbers.values()):
+        return None
+    return {side: found[number] for side, number in numbers.items()}
 
 
 async def _money_proof(
-    session: dict[str, Any],
-    before: dict[str, Any],
-    authorization: str,
-    database: DemoDatabase,
+    session: dict[str, Any], before: dict[str, Any], database: DemoDatabase
 ) -> dict[str, Any]:
     """Balances and record counts for this payment only, never the whole table."""
-    after = await _balances(session, authorization)
+    after = await _balances(session["transfer"], database)
     records = await database.payment_records(session["transfer"]["idempotency_key"])
     return {
         "source_before_minor": before["source"]["balance_minor"],
-        "source_after_minor": after["source"]["balance_minor"],
+        "source_after_minor": after["source"]["balance_minor"] if after else None,
         "destination_before_minor": before["destination"]["balance_minor"],
-        "destination_after_minor": after["destination"]["balance_minor"],
+        "destination_after_minor": after["destination"]["balance_minor"] if after else None,
         "transfer_count": records["transfers"] if records else None,
         "ledger_record_count": records["ledger_records"] if records else None,
         "record_saved": bool(records["ledger_records"]) if records else None,
+        "money_moved": bool(records["transfers"]) if records else None,
+        "checked_at": datetime.now(UTC).isoformat(),
     }
+
+
+async def _check_money_after_fix(
+    store: DemoSessionStore, session: dict[str, Any], database: DemoDatabase
+) -> dict[str, Any]:
+    """Look again after the fix: a request that was stuck may have finished meanwhile."""
+    snapshots = session["snapshots"]
+    first = snapshots.get("money_after_execution")
+    if not first or not snapshots.get("balances_before"):
+        return session
+    latest = await _money_proof(session, snapshots["balances_before"], database)
+    known = None not in (first["transfer_count"], latest["transfer_count"])
+    latest["money_moved_after_fix"] = (
+        latest["transfer_count"] != first["transfer_count"] if known else None
+    )
+    latest["record_saved_after_fix"] = (
+        first["ledger_record_count"] == 0 and latest["ledger_record_count"] == 1
+    )
+
+    def update(value: dict[str, Any]) -> None:
+        shown = value["snapshots"].get("money_after_fix") or {}
+        value["snapshots"]["money_after_fix"] = latest
+        if latest["money_moved_after_fix"] and not shown.get("money_moved_after_fix"):
+            append_demo_event(
+                value,
+                "money_moved_before_approval",
+                "WARNING",
+                "Money moved after the fix, before anyone approved it.",
+            )
+        elif latest["record_saved_after_fix"] and not shown.get("record_saved_after_fix"):
+            append_demo_event(
+                value,
+                "record_saved_after_fix",
+                "INFORMATION",
+                (
+                    "Money had already moved once, before the fix. After the fix, the waiting "
+                    "Ledger request finished and saved its record. Approval confirms the "
+                    "final result."
+                ),
+            )
+
+    return await store.mutate(session["session_id"], update)
 
 
 async def require_not_unfinished_demo(
@@ -262,7 +317,7 @@ async def contract(_: dict = Depends(_engineer)) -> dict[str, Any]:
             "visible_transfer_count": 1,
         },
         "mystery_fault": {
-            "selection": "server-side commit/reveal over 9 faults",
+            "selection": "server-side commit/reveal over 26 faults",
             "reveal_requires_diagnosis": True,
         },
         "ordered_actions": [
@@ -470,6 +525,120 @@ async def _raw_evidence(transfer_id: str, authorization: str) -> dict[str, Any]:
     )
 
 
+class _GatewaySteps:
+    """The gateway's own two calls, with the real time of each start and end."""
+
+    def __init__(self) -> None:
+        self.events: list[dict[str, Any]] = []
+        self.milliseconds: dict[str, float] = {}
+        self.failure: dict[str, Any] | None = None
+
+    async def call(self, step: str, service: str, request: Awaitable[Any]) -> Any:
+        """Return the answer, or None after an outage. Anything else is raised."""
+        self._add(step, service, "STARTED")
+        started = monotonic()
+        try:
+            return await request
+        except ServiceFailure as exc:
+            if not exc.is_outage:
+                raise
+            error = {"step": step, "error_type": exc.error_type}
+            if exc.http_status is not None:
+                error["http_status"] = exc.http_status
+            self.failure = {
+                "observed_at": datetime.now(UTC).isoformat(),
+                "service": service,
+                "step": step,
+                "error": error,
+                "funds_status": "NOT_ATTEMPTED",
+            }
+            return None
+        finally:
+            self.milliseconds[service] = round((monotonic() - started) * 1000, 3)
+            self._add(step, service, "FAILED" if self.failure else "SUCCEEDED")
+
+    def _add(self, step: str, service: str, status: str) -> None:
+        self.events.append(
+            {
+                "timestamp": datetime.now(UTC).isoformat(),
+                "recorded_by": "gateway",
+                "service": service,
+                "step": step,
+                "status": status,
+            }
+        )
+
+
+def _unsaved_case(transfer: dict[str, Any], steps: _GatewaySteps) -> dict[str, Any]:
+    """A payment that failed before Transaction could save it. It has no payment ID."""
+    return {
+        "schema_version": "1.0",
+        "transfer_id": None,
+        "state": "NOT_ACCEPTED",
+        "transfer": transfer,
+        "funds_status": "NOT_ATTEMPTED",
+        "requires_review": True,
+        "timeline": [],
+        "case_history": {"failures": [steps.failure], "reviews": [], "recoveries": []},
+        "investigation": {
+            "requires_review": True,
+            "observed_failure_service": steps.failure["service"],
+            "observed_error": steps.failure["error"],
+            "cause_status": "observed_failure_root_cause_unconfirmed",
+        },
+        "journal": None,
+        "evidence_sources": {"workflow": "gateway"},
+    }
+
+
+async def _log_probe(session_id: str, service: str) -> None:
+    """Make a service write one log line, without its database and outside any fault."""
+    try:
+        with demo_correlation(session_id, "log-probe", fault_scope=False):
+            await _service(service, "/internal/v1/log-probe", None, method="GET")
+    except HTTPException:
+        pass  # 404 is the expected answer; only the log line matters.
+
+
+async def _send_payment(
+    session: dict[str, Any], steps: _GatewaySteps, authorization: str, database: DemoDatabase
+) -> dict[str, Any]:
+    """Log the customer in and send the payment, both inside the fault scope."""
+    session_id, transfer = session["session_id"], session["transfer"]
+    # The same rule for every fault, so the request ID reveals nothing.
+    with demo_correlation(session_id, "execute", force_error_bucket=True):
+        if session.get("mode") == "BLIND_RANDOM":
+            # The trained AI was evaluated on traffic without this login.
+            with demo_correlation(session_id, "login", fault_scope=False):
+                customer = await _demo_customer_authorization()
+        else:
+            customer = await steps.call(
+                "customer_login", "authentication", _demo_customer_authorization()
+            )
+        started = (
+            await steps.call(
+                "transfer_request",
+                "transaction",
+                _service("transaction", "/internal/v1/transfers", customer, transfer),
+            )
+            if customer
+            else None
+        )
+    if started is None:
+        # No answer does not prove that nothing was saved, so look.
+        saved = await database.saved_case(transfer["idempotency_key"])
+        _require(saved is not None, "The database could not be checked after the failure")
+        if not saved:
+            return _unsaved_case(transfer, steps)
+        started = saved
+    evidence = await _normalized_evidence(str(started["id"]), authorization)
+    _require(
+        evidence["state"] in {"COMPLETED", "REQUIRES_REVIEW"},
+        "The payment ended in an unexpected state",
+    )
+    return evidence
+
+
 async def _execute_session(
     session_id: str,
     authorization: str,
@@ -496,39 +665,28 @@ async def _execute_session(
 
     await store.mutate(session_id, start)
     transfer = session["transfer"]
+    steps = _GatewaySteps()
     try:
-        customer_authorization = await _demo_customer_authorization()
+        # Preparation is outside the fault scope. The payment has its own login later.
         with demo_correlation(session_id, "setup", fault_scope=False):
-            await prepare_accounts(
-                _service, customer_authorization, transfer["source_account_number"]
-            )
-            sender_before = await _service(
+            setup_authorization = await _demo_customer_authorization()
+            await prepare_accounts(_service, setup_authorization, transfer["source_account_number"])
+            await _service(
                 "account",
                 "/internal/v1/accounts/lookup",
-                customer_authorization,
+                setup_authorization,
                 {"account_number": transfer["source_account_number"]},
             )
-            receiver_before = await _service(
+            await _service(
                 "account",
                 "/internal/v1/accounts/demo/create",
-                customer_authorization,
+                setup_authorization,
                 {"account_number": transfer["destination_account_number"]},
             )
-        before = {"source": sender_before, "destination": receiver_before}
-        # The same rule for every fault, so the request ID reveals nothing.
-        with demo_correlation(session_id, "execute", force_error_bucket=True):
-            started = await _service(
-                "transaction",
-                "/internal/v1/transfers",
-                customer_authorization,
-                transfer,
-            )
-        transfer_id = str(started["id"])
-        evidence = await _normalized_evidence(transfer_id, authorization)
-        _require(
-            evidence["state"] in {"COMPLETED", "REQUIRES_REVIEW"},
-            "The payment ended in an unexpected state",
-        )
+        before = await _balances(transfer, database)
+        _require(before is not None, "The balances could not be read from the database")
+        evidence = await _send_payment(session, steps, authorization, database)
+        transfer_id = evidence["transfer_id"]
         observed = await collect_evidence(
             evidence,
             run_id=session_id,
@@ -536,10 +694,12 @@ async def _execute_session(
             idempotency_key=transfer["idempotency_key"],
             buffer=buffer,
             database=database,
+            gateway_ms=steps.milliseconds,
+            log_probe=lambda service: _log_probe(session_id, service),
         )
         diagnosis = diagnose(observed)
         diagnosis["collected_at"] = datetime.now(UTC).isoformat()
-        proof = await _money_proof(session, before, customer_authorization, database)
+        proof = await _money_proof(session, before, database)
     except Exception:
         if has_fault:
             control.clear(session_id)
@@ -559,10 +719,18 @@ async def _execute_session(
         raise
 
     # The state comes from what was observed, never from the chosen scenario.
-    if evidence["state"] == "REQUIRES_REVIEW":
+    if transfer_id is None:
+        next_state, status = "AWAITING_REVIEW", "REQUIRES_REVIEW"
+        moved = {
+            True: "Money moved.",
+            False: "No money moved.",
+            None: "It could not be checked whether money moved.",
+        }[proof["money_moved"]]
+        detail = f"The payment failed before it got a payment ID. {moved}"
+    elif evidence["state"] == "REQUIRES_REVIEW":
         next_state, status = "AWAITING_REVIEW", "REQUIRES_REVIEW"
         detail = "The payment failed and is paused. The cause is still present."
-    elif (observed.response_ms or 0) >= SLOW_MS:
+    elif diagnosis["cause"] != "NO_PROBLEM":
         next_state, status = "COMPLETED_SLOW", "SLOW"
         detail = "The payment completed, but it was slow. The cause is still present."
     else:
@@ -576,6 +744,7 @@ async def _execute_session(
         value["snapshots"]["balances_before"] = before
         value["snapshots"]["evidence_after_execution"] = evidence
         value["snapshots"]["money_after_execution"] = proof
+        value["snapshots"]["gateway_steps"] = steps.events
         append_demo_event(value, "transfer_executed", status, detail)
         append_demo_event(value, "payment_diagnosed", diagnosis["confidence"], diagnosis["title"])
 
@@ -820,6 +989,10 @@ async def analyze_session(
 ) -> dict[str, Any]:
     session = await _current_session(store, session_id)
     _require_open(session)
+    _require(
+        session["state"] != "AWAITING_REVIEW" or bool(session.get("transfer_id")),
+        "This payment failed before it got a payment ID. Use the evidence-based diagnosis.",
+    )
     if session["state"] not in {
         "AWAITING_REVIEW",
         "APPROVED",
@@ -1002,8 +1175,9 @@ async def health_check(
     authorization: str = Header(...),
     _: dict = Depends(_engineer),
     store: DemoSessionStore = Depends(get_demo_store),
+    database: DemoDatabase = Depends(get_demo_database),
 ) -> dict[str, Any]:
-    """Send a real Rs 0.01 test payment through the affected services."""
+    """Log the demo customer in and send a real Rs 0.01 test payment."""
     await _current_session(store, session_id)
 
     def start(value: dict[str, Any]) -> None:
@@ -1025,8 +1199,7 @@ async def health_check(
     session = await store.mutate(session_id, start)
     paused = list(session["health_check"].get("paused_payments") or [])
     try:
-        customer_authorization = await _demo_customer_authorization()
-        outcome = await run_health_check(_service, customer_authorization, session_id)
+        outcome = await run_health_check(_service, _demo_customer_authorization, session_id)
     except HTTPException as exc:
         outcome = {
             "passed": False,
@@ -1040,7 +1213,7 @@ async def health_check(
         value["health_check"] = {
             "status": "PASSED" if outcome["passed"] else "FAILED",
             "checked_at": datetime.now(UTC).isoformat(),
-            "method": "Rs 0.01 test payment between two health check accounts",
+            "method": "Demo login and Rs 0.01 test payment between two health check accounts",
             "attempts": outcome["attempts"],
             "paused_payments": paused,
         }
@@ -1051,7 +1224,8 @@ async def health_check(
             outcome["attempts"][-1]["reason"],
         )
 
-    return public_session(await store.mutate(session_id, finish))
+    checked = await store.mutate(session_id, finish)
+    return public_session(await _check_money_after_fix(store, checked, database))
 
 
 @router.post("/sessions/{session_id}/approve")
@@ -1060,8 +1234,12 @@ async def approve_recovery(
     payload: DemoApproval,
     identity: dict = Depends(_engineer),
     store: DemoSessionStore = Depends(get_demo_store),
+    database: DemoDatabase = Depends(get_demo_database),
 ) -> dict[str, Any]:
-    await _current_session(store, session_id)
+    current = await _current_session(store, session_id)
+    if (current.get("health_check") or {}).get("status") == "PASSED":
+        # The last look before the decision, so the engineer approves what is true now.
+        await _check_money_after_fix(store, current, database)
 
     def update(value: dict[str, Any]) -> None:
         _require_open(value)
@@ -1088,7 +1266,7 @@ async def approve_recovery(
             value,
             "recovery_approved",
             "APPROVED",
-            "Engineer approved an idempotent resume; recovery has not run yet.",
+            "Engineer approved finishing the same payment once. Recovery has not run yet.",
         )
 
     return public_session(await store.mutate(session_id, update))
@@ -1137,9 +1315,12 @@ async def recover_session(
 
     def update(value: dict[str, Any]) -> None:
         value["state"] = "RECOVERED"
+        value["transfer_id"] = evidence["transfer_id"]
         value["verification"] = {
             "status": "VERIFIED",
-            "same_transfer_id": session["transfer_id"],
+            "same_transfer_id": evidence["transfer_id"],
+            "same_idempotency_key": session["transfer"]["idempotency_key"],
+            "sent_for_the_first_time": session["transfer_id"] is None,
             "single_funds_movement": True,
             "balanced_journal": True,
             "source_balance_minor": proof["source_after_minor"],
@@ -1158,30 +1339,50 @@ async def recover_session(
     return {"session": public_session(updated), "evidence": evidence}
 
 
+async def _finish_payment(
+    session: dict[str, Any], authorization: str, database: DemoDatabase
+) -> tuple[str, bool]:
+    """Finish the same payment once. Returns its ID and whether it had a saved case."""
+    session_id, transfer = session["session_id"], session["transfer"]
+    transfer_id = session["transfer_id"]
+    if transfer_id is None:
+        # An earlier recovery attempt may have reached Transaction, so look first.
+        saved = await database.saved_case(transfer["idempotency_key"])
+        _require(saved is not None, "The database could not be checked before recovery")
+        transfer_id = saved.get("id")
+    with demo_correlation(session_id, "recover"):
+        if transfer_id is None:
+            result = await _service(
+                "transaction",
+                "/internal/v1/transfers",
+                await _demo_customer_authorization(),
+                transfer,
+            )
+        else:
+            result = await _service(
+                "transaction",
+                f"/internal/v1/transfers/{transfer_id}/resume",
+                authorization,
+                {"note": session["approval"]["note"]},
+            )
+    _require(result["state"] == "COMPLETED", "Reviewed transfer did not complete")
+    return str(transfer_id or result["id"]), session["transfer_id"] is not None
+
+
 async def _recover_once(
     session: dict[str, Any], authorization: str, database: DemoDatabase
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    transfer_id = session["transfer_id"]
-    with demo_correlation(session["session_id"], "recover"):
-        resumed = await _service(
-            "transaction",
-            f"/internal/v1/transfers/{transfer_id}/resume",
-            authorization,
-            {"note": session["approval"]["note"]},
-        )
-    _require(resumed["state"] == "COMPLETED", "Reviewed transfer did not complete")
+    transfer_id, had_case = await _finish_payment(session, authorization, database)
     evidence = await _normalized_evidence(transfer_id, authorization)
-    before = session["snapshots"]["balances_before"]
-    proof = await _money_proof(
-        session, before, await _demo_customer_authorization(), database
-    )
+    proof = await _money_proof(session, session["snapshots"]["balances_before"], database)
+    history = evidence["case_history"]
     amount = session["transfer"]["amount_minor"]
     journal_entries = (evidence.get("journal") or {}).get("entries") or []
     verified = (
         evidence["state"] == "COMPLETED"
         and evidence["funds_status"] == "COMMITTED"
-        and bool(evidence["case_history"]["reviews"])
-        and bool(evidence["case_history"]["recoveries"])
+        # A payment that was never saved before has no earlier failure to review there.
+        and (not had_case or (bool(history["reviews"]) and bool(history["recoveries"])))
         and proof["source_after_minor"] == proof["source_before_minor"] - amount
         and proof["destination_after_minor"] == proof["destination_before_minor"] + amount
         and proof["transfer_count"] == 1

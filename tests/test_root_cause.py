@@ -49,10 +49,39 @@ def test_slow_500_without_logs_is_unknown():
     assert diagnose(ObservedEvidence(**evidence))["cause"] == "UNKNOWN"
 
 
+QUICK = {"authentication": 200, "transaction": 40, "payment": 80, "account": 25, "ledger": 25}
+
+
+def completed(own_ms, total_ms):
+    return diagnose(
+        ObservedEvidence(
+            payment_completed=True,
+            affected_service=max(own_ms, key=own_ms.get) if own_ms else None,
+            logs_available=own_ms is not None,
+            own_ms=own_ms,
+            total_ms=total_ms,
+        )
+    )
+
+
+@pytest.mark.parametrize("service", list(QUICK))
+def test_the_service_with_the_long_own_time_is_the_slow_one(service):
+    result = completed({**QUICK, service: 1550}, 2000)
+    assert (result["cause"], result["service"]) == ("SLOW_DATABASE", service)
+
+
 def test_normal_cold_start_is_not_called_slow():
-    # 480 ms was the slowest normal Ledger call measured on the demo laptop.
-    evidence = {**FAILED, "payment_completed": True, "response_ms": 480.0}
-    assert diagnose(ObservedEvidence(**evidence))["cause"] == "NO_PROBLEM"
+    # 666 ms was the slowest normal own time measured on the demo laptop.
+    assert completed({**QUICK, "transaction": 666}, 1100)["cause"] == "NO_PROBLEM"
+    # The first payment after a gateway start: 1.86 s, mostly between the services.
+    assert completed(QUICK, 1860)["cause"] == "NO_PROBLEM"
+
+
+def test_slow_payment_without_a_single_clear_cause_is_unknown():
+    assert completed({**QUICK, "account": 1500, "ledger": 1500}, 3300)["cause"] == "UNKNOWN"
+    assert completed(QUICK, 3000)["cause"] == "UNKNOWN"
+    assert completed(None, 3000)["cause"] == "UNKNOWN"
+    assert completed(None, 600)["confidence"] == "MEDIUM"
 
 
 @pytest.mark.parametrize(

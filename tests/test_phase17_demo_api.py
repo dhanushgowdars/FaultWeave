@@ -26,6 +26,15 @@ class FakeAssistant:
 
 
 class FakeDatabase:
+    recovered = False
+
+    async def account_balances(self, numbers):
+        source, destination = (99_000, 1_000) if self.recovered else (100_000, 0)
+        return {
+            number: {"account_number": number, "balance_minor": balance}
+            for number, balance in zip(numbers, (source, destination), strict=True)
+        }
+
     async def service_activity(self, _service):
         return None
 
@@ -103,6 +112,7 @@ def test_fault_demo_requires_analysis_and_approval_before_recovery(tmp_path, mon
             return {"id": "transfer-1", "state": "REQUIRES_REVIEW"}
         if path.endswith("/resume"):
             state["recovered"] = True
+            monkeypatch.setattr(FakeDatabase, "recovered", True)
             return {"id": "transfer-1", "state": "COMPLETED"}
         if path.endswith("/evidence"):
             return deepcopy(evidence(recovered=state["recovered"]))

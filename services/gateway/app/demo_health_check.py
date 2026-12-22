@@ -29,6 +29,7 @@ RETRY_PAUSE_SECONDS = 2.0
 CLEANUP_NOTE = "Health check cleanup: finish the paused Rs 0.01 test payment."
 
 Service = Callable[..., Awaitable[dict[str, Any]]]
+Login = Callable[[], Awaitable[str]]
 
 
 async def _account(service: Service, authorization: str, number: str) -> dict[str, Any]:
@@ -65,21 +66,44 @@ async def prepare_accounts(service: Service, authorization: str, funding_account
         raise HTTPException(status_code=502, detail="Health check accounts could not be prepared")
 
 
-async def send_test_payment(
-    service: Service, authorization: str, session_id: str
-) -> dict[str, Any]:
-    """Send one test payment under the session's run ID and judge the result."""
-    # Setup scope: this lookup must not be mistaken for the check itself.
-    with demo_correlation(session_id, "health-setup", fault_scope=False):
-        first = await _account(service, authorization, ACCOUNT_A)
-        second = await _account(service, authorization, ACCOUNT_B)
-    source, destination = ACCOUNT_A, ACCOUNT_B
-    if second["balance_minor"] > first["balance_minor"]:
-        source, destination = destination, source
+def _failed(reason: str) -> dict[str, Any]:
+    return {
+        "passed": False,
+        "reason": reason,
+        "transfer_id": None,
+        "paused": False,
+        "slowest_step_ms": None,
+        "own_ms": {},
+    }
+
+
+async def send_test_payment(service: Service, login: Login, session_id: str) -> dict[str, Any]:
+    """Log the demo customer in, send one test payment and judge the result.
+
+    Both use the session's run ID, so a fault in any of the services is noticed.
+    """
     attempt = uuid4().hex[:12]
     # force_error_bucket picks a request ID that a partial error burst would hit,
     # so the check cannot pass by luck.
     with demo_correlation(session_id, f"health-{attempt}", force_error_bucket=True):
+        started = monotonic()
+        try:
+            authorization = await login()
+        except HTTPException as exc:
+            return _failed(f"The demo customer could not log in (status {exc.status_code}).")
+        login_ms = (monotonic() - started) * 1000
+    try:
+        # Setup scope: this lookup must not be mistaken for the check itself.
+        with demo_correlation(session_id, "health-setup", fault_scope=False):
+            first = await _account(service, authorization, ACCOUNT_A)
+            second = await _account(service, authorization, ACCOUNT_B)
+    except HTTPException as exc:
+        return _failed(f"The test accounts could not be read (status {exc.status_code}).")
+    source, destination = ACCOUNT_A, ACCOUNT_B
+    if second["balance_minor"] > first["balance_minor"]:
+        source, destination = destination, source
+    with demo_correlation(session_id, f"health-{attempt}", force_error_bucket=True):
+        started = monotonic()
         try:
             case = await service(
                 "transaction",
@@ -94,19 +118,15 @@ async def send_test_payment(
                 },
             )
         except HTTPException as exc:
-            return {
-                "passed": False,
-                "reason": f"The test payment could not be sent (status {exc.status_code}).",
-                "transfer_id": None,
-                "slowest_step_ms": None,
-            }
-    payment = (case.get("evidence") or {}).get("payment") or {}
-    timings = step_durations(payment)
-    slowest = max(timings.values(), default=None)
-    recorded = bool((payment.get("evidence") or {}).get("ledger_posting"))
+            return _failed(f"The test payment could not be sent (status {exc.status_code}).")
+        payment_ms = (monotonic() - started) * 1000
+    timings = _timings(case, login_ms, payment_ms)
+    slowest = max(timings.values())
+    saved = (case.get("evidence") or {}).get("payment") or {}
+    recorded = bool((saved.get("evidence") or {}).get("ledger_posting"))
     if case.get("state") != "COMPLETED" or not recorded:
         passed, reason = False, "The test payment did not complete."
-    elif slowest is None or slowest >= SLOW_MS:
+    elif slowest >= SLOW_MS:
         passed, reason = False, "The test payment completed, but a service is still too slow."
     else:
         passed, reason = True, "The test payment completed quickly and its record was saved."
@@ -116,17 +136,29 @@ async def send_test_payment(
         "transfer_id": case.get("id"),
         "paused": case.get("state") != "COMPLETED",
         "slowest_step_ms": slowest,
+        "own_ms": timings,
     }
 
 
-async def run_health_check(
-    service: Service, authorization: str, session_id: str
-) -> dict[str, Any]:
+def _timings(case: dict[str, Any], login_ms: float, payment_ms: float) -> dict[str, float]:
+    """Split the measured time by step. Outer steps exclude the steps inside them."""
+    inner = step_durations((case.get("evidence") or {}).get("payment") or {})
+    outer = step_durations(case).get("payment_execution")
+    result = {"login": login_ms, **inner}
+    if outer is None:
+        result["transaction_and_payment"] = payment_ms - sum(inner.values())
+    else:
+        result["transaction"] = payment_ms - outer
+        result["payment"] = outer - sum(inner.values())
+    return {name: round(max(value, 0.0), 3) for name, value in result.items()}
+
+
+async def run_health_check(service: Service, login: Login, session_id: str) -> dict[str, Any]:
     """Retry for a limited time and report every attempt."""
     attempts: list[dict[str, Any]] = []
     deadline = monotonic() + RETRY_SECONDS
     while True:
-        attempts.append(await send_test_payment(service, authorization, session_id))
+        attempts.append(await send_test_payment(service, login, session_id))
         if attempts[-1]["passed"] or monotonic() + RETRY_PAUSE_SECONDS >= deadline:
             break
         await asyncio.sleep(RETRY_PAUSE_SECONDS)

@@ -29,6 +29,20 @@ def _nonce_for(scenario_id: str) -> str:
     raise AssertionError(f"unable to find deterministic nonce for {scenario_id}")
 
 
+class _Database:
+    async def account_balances(self, numbers):
+        return {number: {"account_number": number, "balance_minor": 0} for number in numbers}
+
+    async def service_activity(self, _service):
+        return None
+
+    async def payment_records(self, _key):
+        return None
+
+    async def saved_case(self, _key):
+        return {}
+
+
 def _engineer_app(store: DemoSessionStore, control: DemoFaultControl) -> FastAPI:
     app = FastAPI()
     app.include_router(demo_api.router)
@@ -38,6 +52,7 @@ def _engineer_app(store: DemoSessionStore, control: DemoFaultControl) -> FastAPI
     }
     app.dependency_overrides[demo_api.get_demo_store] = lambda: store
     app.dependency_overrides[demo_api.get_demo_fault_control] = lambda: control
+    app.dependency_overrides[demo_api.get_demo_database] = _Database
     app.dependency_overrides[demo_api.get_demo_workload_runner] = _InstantWorkload
     return app
 

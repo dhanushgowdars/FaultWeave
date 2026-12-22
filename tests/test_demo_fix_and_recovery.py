@@ -6,6 +6,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from app import demo_api
 
 from tests.demo_harness import FAULT_SCENARIOS, TRUE_CAUSE, demo_system
 
@@ -22,7 +23,9 @@ def test_fault_is_diagnosed_fixed_checked_and_recovered_once(tmp_path, monkeypat
         async with demo_system(tmp_path, monkeypatch) as demo:
             session_id, result = await demo.run(scenario_id=scenario_id)
             session, diagnosis = result["session"], result["diagnosis"]
-            slow = scenario_id == "ledger-slow-database"
+            slow = scenario_id.endswith("slow-database")
+            early = scenario_id.startswith(("authentication", "transaction")) and not slow
+            assert (session["transfer_id"] is None) is early
             assert session["state"] == ("COMPLETED_SLOW" if slow else "AWAITING_REVIEW")
             assert (diagnosis["cause"], diagnosis["service"]) == TRUE_CAUSE[scenario_id], diagnosis
             assert diagnosis["is_trained_ai"] is False
@@ -35,7 +38,8 @@ def test_fault_is_diagnosed_fixed_checked_and_recovered_once(tmp_path, monkeypat
                 assert (await demo.step(session_id, action)).status_code == 409
             assert (await demo.step(session_id, "approve", json=NOTE)).status_code == 409
             resume = f"/api/v1/transfers/{session['transfer_id']}/resume"
-            assert (await demo.call("POST", resume, json=NOTE)).status_code == 409
+            if not early:
+                assert (await demo.call("POST", resume, json=NOTE)).status_code == 409
 
             # The health check's own payment FAILS while the fault is active.
             before_fix = await demo.test_payment(session_id)
@@ -53,12 +57,27 @@ def test_fault_is_diagnosed_fixed_checked_and_recovered_once(tmp_path, monkeypat
             assert demo.control.read() is None
             # The fix alone is not enough.
             assert (await demo.step(session_id, "approve", json=NOTE)).status_code == 409
-            assert (await demo.call("POST", resume, json=NOTE)).status_code == 409
+            if not early:
+                assert (await demo.call("POST", resume, json=NOTE)).status_code == 409
 
             # The same check PASSES after the fix and finishes its paused payment.
             checked = (await demo.step(session_id, "health-check")).json()
             assert checked["health_check"]["status"] == "PASSED", checked["health_check"]
             assert checked["health_check"]["paused_payments"] == []
+
+            # No money may move between the fix and the approval.
+            first, after_fix = (
+                money(checked, "money_after_execution"),
+                money(checked, "money_after_fix"),
+            )
+            assert after_fix["money_moved_after_fix"] is False
+            for name in ("transfer_count", "source_after_minor", "destination_after_minor"):
+                assert after_fix[name] == first[name]
+            moved = slow or scenario_id.startswith("ledger")
+            assert first["money_moved"] is moved
+            late = scenario_id == "ledger-database-lock"
+            assert after_fix["record_saved_after_fix"] is late
+            assert ("record_saved_after_fix" in [e["action"] for e in checked["events"]]) is late
 
             if slow:
                 proof = money(session, "money_after_execution")
@@ -67,13 +86,16 @@ def test_fault_is_diagnosed_fixed_checked_and_recovered_once(tmp_path, monkeypat
                 assert (await demo.step(session_id, "recover")).status_code == 409
                 approved = await demo.step(session_id, "approve", json=NOTE)
                 assert approved.status_code == 200, approved.text
-                assert (await demo.call("POST", resume, json=NOTE)).status_code == 409
+                if not early:
+                    assert (await demo.call("POST", resume, json=NOTE)).status_code == 409
                 results = await asyncio.gather(
                     *[demo.step(session_id, "recover") for _ in range(3)]
                 )
                 assert sorted(item.status_code for item in results) == [200, 409, 409]
                 final = next(item for item in results if item.status_code == 200).json()
                 assert final["session"]["state"] == "RECOVERED"
+                assert final["session"]["verification"]["sent_for_the_first_time"] is early
+                assert final["session"]["transfer_id"]
                 proof = money(final["session"], "money_after_recovery")
             assert proof["source_before_minor"] - proof["source_after_minor"] == 1000
             assert proof["destination_after_minor"] - proof["destination_before_minor"] == 1000
@@ -96,6 +118,74 @@ def test_normal_payment_completes_with_no_problem_found(tmp_path, monkeypatch):
             result = (await demo.step(created.json()["session_id"], "execute")).json()
             assert result["session"]["state"] == "COMPLETED"
             assert result["diagnosis"]["cause"] == "NO_PROBLEM"
+
+    asyncio.run(scenario())
+
+
+def test_early_failure_is_a_real_case_without_a_payment_id(tmp_path, monkeypatch):
+    async def scenario():
+        async with demo_system(tmp_path, monkeypatch) as demo:
+            session_id, result = await demo.run(scenario_id="authentication-service-unavailable")
+            session = result["session"]
+            assert session["state"] == "AWAITING_REVIEW"
+            assert result["evidence"]["transfer_id"] is None
+            assert "No money moved" in session["events"][-2]["detail"]
+            steps = session["snapshots"]["gateway_steps"]
+            assert [(item["step"], item["status"]) for item in steps] == [
+                ("customer_login", "STARTED"),
+                ("customer_login", "FAILED"),
+            ]
+            # The engineer can still log in: only the demo customer's login is affected.
+            login = {"username": "transfer-engineer", "password": "engineer-pass"}
+            assert (await demo.call("POST", "/api/v1/auth/login", json=login)).status_code == 200
+            blocked = await demo.step(session_id, "analyze")
+            assert blocked.status_code == 409 and "payment ID" in blocked.json()["detail"]
+
+    asyncio.run(scenario())
+
+
+def test_recovery_never_sends_an_early_payment_twice(tmp_path, monkeypatch):
+    """The first attempt reaches Transaction, but the gateway loses the answer."""
+
+    async def scenario():
+        async with demo_system(tmp_path, monkeypatch) as demo:
+            session_id, _ = await demo.run(scenario_id="transaction-error-response")
+            await demo.step(session_id, "apply-fix")
+            await demo.step(session_id, "health-check")
+            await demo.step(session_id, "approve", json=NOTE)
+            real, sent = demo_api._service, []
+
+            async def losing(target, path, *args, **kwargs):
+                answer = await real(target, path, *args, **kwargs)
+                if path == "/internal/v1/transfers":
+                    sent.append(path)
+                    raise demo_api.ServiceFailure(503, "lost", error_type="ReadTimeout")
+                return answer
+
+            monkeypatch.setattr(demo_api, "_service", losing)
+            assert (await demo.step(session_id, "recover")).status_code == 503
+            assert demo.store.load(session_id)["state"] == "APPROVED"
+            final = (await demo.step(session_id, "recover")).json()["session"]
+            assert final["state"] == "RECOVERED" and len(sent) == 1
+            proof = money(final, "money_after_recovery")
+            assert (proof["transfer_count"], proof["ledger_record_count"]) == (1, 1)
+
+    asyncio.run(scenario())
+
+
+def test_money_moving_before_approval_is_reported(tmp_path, monkeypatch):
+    async def scenario():
+        async with demo_system(tmp_path, monkeypatch) as demo:
+            session_id, _ = await demo.run(scenario_id="account-service-unavailable")
+            await demo.step(session_id, "apply-fix")
+
+            async def late_transfer(_key):
+                return {"transfers": 1, "ledger_records": 0}
+
+            monkeypatch.setattr(demo.database, "payment_records", late_transfer)
+            checked = (await demo.step(session_id, "health-check")).json()
+            assert money(checked, "money_after_fix")["money_moved_after_fix"] is True
+            assert checked["events"][-1]["action"] == "money_moved_before_approval"
 
     asyncio.run(scenario())
 
